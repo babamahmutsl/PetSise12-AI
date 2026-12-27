@@ -5,19 +5,15 @@ const path = require("path");
 const crypto = require("crypto");
 
 const PORT = Number(process.env.PORT || 3000);
-const API_KEY = process.env.OPENAI_API_KEY;
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const ACCESS_TOKEN = process.env.PETSISE_TOKEN;
-const MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
-
-// Gerçek Minecraft mute bağlantısı daha sonra kurulacak.
-const MUTE_EXECUTOR_URL = process.env.MUTE_EXECUTOR_URL || "";
-const MUTE_EXECUTOR_TOKEN = process.env.MUTE_EXECUTOR_TOKEN || "";
+const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
 
 const CONFIG_FILE = path.join(__dirname, "sunucu_bilgileri.json");
 const MEMORY_FILE = path.join(__dirname, "memory.json");
 
-if (!API_KEY || !ACCESS_TOKEN) {
-  console.error("OPENAI_API_KEY ve PETSISE_TOKEN gerekli!");
+if (!GROQ_API_KEY || !ACCESS_TOKEN) {
+  console.error("GROQ_API_KEY ve PETSISE_TOKEN gerekli!");
   process.exit(1);
 }
 
@@ -67,7 +63,6 @@ function readBody(req) {
 
     req.on("data", chunk => {
       body += chunk;
-
       if (body.length > 20000) {
         reject(new Error("İstek çok büyük."));
         req.destroy();
@@ -78,7 +73,7 @@ function readBody(req) {
       try {
         resolve(JSON.parse(body || "{}"));
       } catch {
-        reject(new Error("JSON biçimi hatalı."));
+        reject(new Error("Geçersiz JSON."));
       }
     });
 
@@ -98,11 +93,11 @@ async function askAI(messages, jsonMode = false) {
   }
 
   const response = await fetch(
-    "https://api.openai.com/v1/chat/completions",
+    "https://api.groq.com/openai/v1/chat/completions",
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${API_KEY}`,
+        Authorization: `Bearer ${GROQ_API_KEY}`,
         "Content-Type": "application/json"
       },
       body: JSON.stringify(payload)
@@ -113,7 +108,7 @@ async function askAI(messages, jsonMode = false) {
 
   if (!response.ok) {
     throw new Error(
-      result.error?.message || "Yapay zekâ bağlantı hatası."
+      result.error?.message || "Groq API bağlantı hatası."
     );
   }
 
@@ -129,7 +124,7 @@ function knowledgeText() {
 
 function systemPrompt() {
   return `
-Sen PetSiseAI adlı Minecraft sunucu asistanısın.
+Sen PetSiseAI adlı Türkçe Minecraft sunucu asistanısın.
 
 SUNUCU BİLGİLERİ:
 ${JSON.stringify(config, null, 2)}
@@ -138,13 +133,12 @@ ONAYLANMIŞ ÖĞRENİLEN BİLGİLER:
 ${knowledgeText()}
 
 KURALLAR:
-- Türkçe konuş.
-- Samimi ve anlaşılır cevaplar ver.
+- Türkçe ve samimi konuş.
 - Bilmediğin bilgileri uydurma.
-- Şifreleri ve özel bilgileri isteme.
-- Onaylanmamış öğretileri kesin bilgi olarak sunma.
+- Onaylanmamış bilgileri kesin doğru kabul etme.
+- Şifre veya özel bilgi isteme.
 - Gerçekleştirmediğin işlemi yaptım deme.
-- Yalnızca mesajında PetSiseAI adı geçen oyunculara cevap ver.
+- Moderasyon kararlarında kanıtı dikkate al.
 `;
 }
 
@@ -158,10 +152,7 @@ async function handleChat(body) {
 
   const answer = await askAI([
     { role: "system", content: systemPrompt() },
-    {
-      role: "user",
-      content: `${player}: ${message}`
-    }
+    { role: "user", content: `${player}: ${message}` }
   ]);
 
   return { player, answer };
@@ -203,7 +194,6 @@ function handleApprove(body) {
   }
 
   const item = memory.pending.splice(index, 1)[0];
-
   item.status = "approved";
   item.approvedAt = new Date().toISOString();
 
@@ -216,37 +206,6 @@ function handleApprove(body) {
   };
 }
 
-async function executeMute(player, durationSeconds, reason) {
-  if (!MUTE_EXECUTOR_URL || !MUTE_EXECUTOR_TOKEN) {
-    return {
-      executed: false,
-      message: "Minecraft mute bağlantısı henüz kurulmadı."
-    };
-  }
-
-  const response = await fetch(MUTE_EXECUTOR_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${MUTE_EXECUTOR_TOKEN}`
-    },
-    body: JSON.stringify({
-      player,
-      durationSeconds,
-      reason
-    })
-  });
-
-  if (!response.ok) {
-    throw new Error("Minecraft mute bağlantısı başarısız.");
-  }
-
-  return {
-    executed: true,
-    message: "Mute bağlantısı işlemi kabul etti."
-  };
-}
-
 async function handleModeration(body) {
   const target = String(body.target || "").slice(0, 32);
   const evidence = String(body.evidence || "").slice(0, 3000);
@@ -255,10 +214,7 @@ async function handleModeration(body) {
     throw new Error("Oyuncu ve kanıt gerekli.");
   }
 
-  const protectedPlayers = [
-    "bkank_kaan",
-    "osuranta6731"
-  ];
+  const protectedPlayers = ["bkank_kaan", "osuranta6731"];
 
   if (protectedPlayers.includes(target.toLowerCase())) {
     throw new Error("Kurucu ve admin hesapları korunuyor.");
@@ -283,20 +239,15 @@ Yalnızca JSON döndür:
   "durationSeconds": 300
 }
 
-action seçenekleri:
-none, warn, mute, kick, ban
-
-YETKİLER:
-- mute: PetSiseAI uygulayabilir.
-- kick: Yalnızca adminlere öner.
-- ban: Yalnızca adminlere öner.
-- warn: Uyarı önerebilir.
+Yetkiler:
+- mute: İleride güvenli Minecraft bağlantısıyla uygulayabilir.
+- kick: Adminlere önerir, kendisi uygulamaz.
+- ban: Adminlere önerir, kendisi uygulamaz.
+- warn: Uyarı önerir.
 - none: Kanıt yetersizse seç.
 
-Kick ve ban asla uygulama.
-Kanıt olmadan ceza verme.
-durationSeconds mute süresi olsun.
-Şüpheli veya belirsiz durumlarda none seç.
+Kanıtsız ceza verme.
+Belirsiz durumlarda none seç.
 `
     },
     {
@@ -306,41 +257,17 @@ durationSeconds mute süresi olsun.
   ], true);
 
   const decision = JSON.parse(result);
-
   const allowed = ["none", "warn", "mute", "kick", "ban"];
 
   if (!allowed.includes(decision.action)) {
     throw new Error("Geçersiz moderasyon kararı.");
   }
 
-  if (
-    !Number.isFinite(decision.confidence) ||
-    decision.confidence < 0 ||
-    decision.confidence > 1
-  ) {
-    throw new Error("Geçersiz güven puanı.");
-  }
-
-  let muteResult = null;
-
-  if (decision.action === "mute" && decision.confidence >= 0.8) {
-    const duration = Math.min(
-      Math.max(Number(decision.durationSeconds) || 300, 60),
-      3600
-    );
-
-    muteResult = await executeMute(
-      target,
-      duration,
-      decision.reason
-    );
-  }
-
   const report = {
     id: crypto.randomUUID(),
     target,
     decision,
-    muteResult,
+    executed: false,
     createdAt: new Date().toISOString()
   };
 
@@ -350,14 +277,11 @@ durationSeconds mute süresi olsun.
   return {
     success: true,
     report,
-    message:
-      decision.action === "ban" || decision.action === "kick"
-        ? "Adminlere işlem önerisi oluşturuldu."
-        : decision.action === "mute"
-          ? muteResult?.executed
-            ? "Mute işlemi bağlantıya gönderildi."
-            : "Mute önerildi fakat Minecraft bağlantısı henüz yok."
-          : "Moderasyon değerlendirmesi tamamlandı."
+    message: ["ban", "kick"].includes(decision.action)
+      ? "Adminlere işlem önerisi oluşturuldu."
+      : decision.action === "mute"
+        ? "Mute önerisi oluşturuldu; Minecraft bağlantısı henüz kurulmadı."
+        : "Moderasyon değerlendirmesi tamamlandı."
   };
 }
 
@@ -365,14 +289,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     return send(res, 200, {
       online: true,
-      name: "PetSiseAI"
+      name: "PetSiseAI",
+      provider: "Groq"
     });
   }
 
   if (!authorized(req)) {
-    return send(res, 401, {
-      error: "Yetkisiz erişim."
-    });
+    return send(res, 401, { error: "Yetkisiz erişim." });
   }
 
   try {
@@ -388,21 +311,18 @@ const server = http.createServer(async (req, res) => {
     } else if (req.method === "POST" && req.url === "/moderate") {
       result = await handleModeration(body);
     } else {
-      return send(res, 404, {
-        error: "Adres bulunamadı."
-      });
+      return send(res, 404, { error: "Adres bulunamadı." });
     }
 
     send(res, 200, result);
   } catch (error) {
     console.error(error);
-    send(res, 400, {
-      error: error.message
-    });
+    send(res, 400, { error: error.message });
   }
 });
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log("PetSiseAI hazır!");
+  console.log("Yapay zekâ sağlayıcısı: Groq");
   console.log(`Port: ${PORT}`);
 });
