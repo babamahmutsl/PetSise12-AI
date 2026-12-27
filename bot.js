@@ -293,6 +293,24 @@ Belirsiz durumlarda none seç.
 }
 
 const server = http.createServer(async (req, res) => {
+  // CORS izinleri
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET, POST, OPTIONS"
+  );
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization"
+  );
+  res.setHeader("Access-Control-Max-Age", "86400");
+
+  // Tarayıcının ön kontrol isteği
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    return res.end();
+  }
+
   let pathname;
 
   try {
@@ -304,7 +322,6 @@ const server = http.createServer(async (req, res) => {
     return send(res, 400, { error: "Geçersiz adres." });
   }
 
-  // Sağlık kontrolü herkese açık.
   if (req.method === "GET" && pathname === "/health") {
     return send(res, 200, {
       online: true,
@@ -314,14 +331,15 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Diğer bütün işlemler token gerektirir.
   if (!authorized(req)) {
     return send(res, 401, { error: "Yetkisiz erişim." });
   }
 
   try {
     if (req.method !== "POST") {
-      return send(res, 405, { error: "Bu yöntem desteklenmiyor." });
+      return send(res, 405, {
+        error: "Bu yöntem desteklenmiyor."
+      });
     }
 
     const body = await readBody(req);
