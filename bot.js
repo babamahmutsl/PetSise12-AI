@@ -3,11 +3,18 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const mineflayer = require("mineflayer");
 
 const PORT = Number(process.env.PORT || 3000);
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const ACCESS_TOKEN = process.env.PETSISE_TOKEN;
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+
+const MC_ENABLED = process.env.MINECRAFT_BOT_ENABLED === "true";
+const MC_HOST = process.env.MINECRAFT_HOST || "hyatuk12.aternos.me";
+const MC_PORT = Number(process.env.MINECRAFT_PORT || 42737);
+const MC_USERNAME = process.env.MINECRAFT_USERNAME || "PetSiseAI";
+const MC_PASSWORD = process.env.MINECRAFT_PASSWORD;
 
 const CONFIG_FILE = path.join(__dirname, "sunucu_bilgileri.json");
 const MEMORY_FILE = path.join(__dirname, "memory.json");
@@ -64,7 +71,6 @@ function readBody(req) {
 
     req.on("data", chunk => {
       if (rejected) return;
-
       body += chunk;
 
       if (body.length > 20000) {
@@ -146,6 +152,7 @@ KURALLAR:
 - Şifre veya özel bilgi isteme.
 - Gerçekleştirmediğin işlemi yaptım deme.
 - Moderasyon kararlarında kanıtı dikkate al.
+- Minecraft sohbetine uygun kısa cevaplar ver.
 `;
 }
 
@@ -246,13 +253,8 @@ Yalnızca JSON döndür:
   "durationSeconds": 300
 }
 
-Yetkiler:
-- mute: Henüz uygulanamaz, yalnızca öneri oluşturur.
-- kick: Adminlere önerir, kendisi uygulamaz.
-- ban: Adminlere önerir, kendisi uygulamaz.
-- warn: Uyarı önerir.
-- none: Kanıt yetersizse seç.
-
+Mute, kick ve ban yalnızca öneridir.
+Hiçbir cezayı kendin uygulama.
 Kanıtsız ceza verme.
 Belirsiz durumlarda none seç.
 `
@@ -284,28 +286,220 @@ Belirsiz durumlarda none seç.
   return {
     success: true,
     report,
-    message: ["ban", "kick"].includes(decision.action)
-      ? "Adminlere işlem önerisi oluşturuldu."
-      : decision.action === "mute"
-        ? "Mute önerisi oluşturuldu; Minecraft bağlantısı henüz kurulmadı."
-        : "Moderasyon değerlendirmesi tamamlandı."
+    message: "Moderasyon değerlendirmesi tamamlandı."
   };
 }
 
+// ----------------------------------
+// MINECRAFT BOT
+// ----------------------------------
+
+let mcBot = null;
+let mcCheckInterval = null;
+let mcStarting = false;
+const playerCooldowns = new Map();
+
+function realPlayerCount() {
+  if (!mcBot) return 0;
+
+  return Object.keys(mcBot.players || {})
+    .filter(name => name.toLowerCase() !== MC_USERNAME.toLowerCase())
+    .length;
+}
+
+function stopMinecraftBot(reason) {
+  if (!mcBot) return;
+
+  console.log("PetSiseAI ayrılıyor:", reason);
+
+  if (mcCheckInterval) {
+    clearInterval(mcCheckInterval);
+    mcCheckInterval = null;
+  }
+
+  const currentBot = mcBot;
+  mcBot = null;
+
+  try {
+    currentBot.quit(reason);
+  } catch (error) {
+    console.error("Bot çıkış hatası:", error.message);
+  }
+}
+
+function checkRealPlayers() {
+  if (!mcBot) return;
+
+  const count = realPlayerCount();
+
+  console.log("Gerçek oyuncu sayısı:", count);
+
+  if (count === 0) {
+    stopMinecraftBot("Gerçek oyuncu kalmadı.");
+  }
+}
+
+function startMinecraftBot() {
+  if (!MC_ENABLED) {
+    throw new Error("MINECRAFT_BOT_ENABLED true olmalı.");
+  }
+
+  if (!MC_PASSWORD) {
+    throw new Error("MINECRAFT_PASSWORD eksik.");
+  }
+
+  if (mcBot || mcStarting) {
+    return { success: true, message: "Bot zaten çalışıyor veya bağlanıyor." };
+  }
+
+  mcStarting = true;
+
+  console.log("PetSiseAI Minecraft'a bağlanıyor...");
+
+  let bot;
+
+  try {
+    bot = mineflayer.createBot({
+      host: MC_HOST,
+      port: MC_PORT,
+      username: MC_USERNAME,
+      auth: "offline"
+    });
+  } catch (error) {
+    mcStarting = false;
+    throw error;
+  }
+
+  mcBot = bot;
+
+  bot.on("login", () => {
+    console.log("Minecraft sunucusuna bağlantı kuruldu.");
+    mcStarting = false;
+  });
+
+  bot.on("spawn", () => {
+    console.log("PetSiseAI dünyaya girdi.");
+
+    // AuthMe girişi
+    setTimeout(() => {
+      if (mcBot !== bot) return;
+
+      bot.chat(`/login ${MC_PASSWORD}`);
+      console.log("AuthMe giriş komutu gönderildi.");
+    }, 2500);
+
+    // Giriş ve oyuncu listesinin oturmasını bekle
+    setTimeout(() => {
+      if (mcBot !== bot) return;
+
+      checkRealPlayers();
+
+      if (mcBot === bot) {
+        mcCheckInterval = setInterval(() => {
+          if (mcBot === bot) checkRealPlayers();
+        }, 30000);
+      }
+    }, 8000);
+  });
+
+  bot.on("playerJoined", player => {
+    console.log("Oyuncu katıldı:", player.username);
+  });
+
+  bot.on("playerLeft", player => {
+    console.log("Oyuncu ayrıldı:", player.username);
+
+    setTimeout(() => {
+      if (mcBot === bot) checkRealPlayers();
+    }, 2000);
+  });
+
+  // Minecraft sohbetinden AI'ya soru
+  bot.on("chat", async (username, message) => {
+    if (!username || username.toLowerCase() === MC_USERNAME.toLowerCase()) {
+      return;
+    }
+
+    if (!message.toLowerCase().includes("petsiseai")) {
+      return;
+    }
+
+    const now = Date.now();
+    const last = playerCooldowns.get(username) || 0;
+
+    if (now - last < 8000) {
+      return;
+    }
+
+    playerCooldowns.set(username, now);
+
+    try {
+      const result = await handleChat({
+        player: username,
+        message
+      });
+
+      if (mcBot !== bot || result.ignored || !result.answer) return;
+
+      const answer = String(result.answer)
+        .replace(/```[\s\S]*?```/g, "")
+        .replace(/[*_`#]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!answer) return;
+
+      // Minecraft sohbet sınırına uygun kısa cevap
+      bot.chat(answer.slice(0, 240));
+
+    } catch (error) {
+      console.error("Minecraft AI cevap hatası:", error.message);
+
+      if (mcBot === bot) {
+        bot.chat("Şu anda cevap veremiyorum. Biraz sonra tekrar dene.");
+      }
+    }
+  });
+
+  bot.on("kicked", reason => {
+    console.log("Minecraft bot atıldı:", reason);
+  });
+
+  bot.on("error", error => {
+    console.error("Minecraft bot hatası:", error.message);
+  });
+
+  bot.on("end", reason => {
+    console.log("Minecraft bağlantısı kapandı:", reason || "Bilinmiyor");
+
+    if (mcCheckInterval) {
+      clearInterval(mcCheckInterval);
+      mcCheckInterval = null;
+    }
+
+    if (mcBot === bot) {
+      mcBot = null;
+    }
+
+    mcStarting = false;
+  });
+
+  return {
+    success: true,
+    message: "Minecraft bağlantısı başlatıldı."
+  };
+}
+
+// ----------------------------------
+// HTTP API
+// ----------------------------------
+
 const server = http.createServer(async (req, res) => {
-  // CORS izinleri
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader(
-    "Access-Control-Allow-Methods",
-    "GET, POST, OPTIONS"
-  );
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization"
-  );
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Max-Age", "86400");
 
-  // Tarayıcının ön kontrol isteği
   if (req.method === "OPTIONS") {
     res.writeHead(204);
     return res.end();
@@ -327,7 +521,8 @@ const server = http.createServer(async (req, res) => {
       online: true,
       name: "PetSiseAI",
       provider: "Groq",
-      model: MODEL
+      model: MODEL,
+      minecraftBot: mcBot ? "connected" : "disconnected"
     });
   }
 
@@ -336,6 +531,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === "GET" && pathname === "/bot/status") {
+      return send(res, 200, {
+        connected: !!mcBot,
+        username: MC_USERNAME,
+        realPlayers: realPlayerCount()
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/bot/start") {
+      const result = startMinecraftBot();
+      return send(res, 200, result);
+    }
+
     if (req.method !== "POST") {
       return send(res, 405, {
         error: "Bu yöntem desteklenmiyor."
@@ -358,6 +566,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     send(res, 200, result);
+
   } catch (error) {
     console.error(error);
     send(res, 400, { error: error.message });
@@ -368,4 +577,14 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log("PetSiseAI hazır!");
   console.log("Yapay zekâ sağlayıcısı: Groq");
   console.log(`Port: ${PORT}`);
+
+  if (MC_ENABLED) {
+    try {
+      startMinecraftBot();
+    } catch (error) {
+      console.error("Minecraft başlatma hatası:", error.message);
+    }
+  } else {
+    console.log("Minecraft botu devre dışı.");
+  }
 });
