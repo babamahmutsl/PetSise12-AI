@@ -1,0 +1,99 @@
+
+sunucu:
+  adi: "PetŞişe12 Minecraft Sunucusu"
+  ip: "hyatuk12.aternos.me"
+  port: 42737
+  surum: "26.1.1"
+  platform: "Java"
+  hosting: "Aternos"
+
+yetkililer:
+  kurucu: "bkank_kaan"
+  admin: "osuranta6731"
+
+giris:
+  eklenti: "AuthMe"
+  kayit: "/register"
+  giris: "/login"
+  sifre_degistir: "/changepassword"
+  cikis: "/logout"
+
+kurallar:
+  - "Başkalarının yaptığı yapıları kırmak yasaktır."
+  - "Sorun yaşarsanız yetkiliye haber vermeden müdahale etmeyin."
+  - "Hile ve haksız avantaj kullanmak yasaktır."
+  - "Hakaret, küfür ve taciz yasaktır."
+  - "Spam ve reklam yapmak yasaktır."
+  - "Diğer oyuncuları rahatsız etmek yasaktır."
+  - "Bug ve açıkları kötüye kullanmak yasaktır."
+  - "Yetkililerin kararlarına saygı gösterin."
+  - "Sunucunun düzenini bozmayın."
+  - "Herkese saygılı davranın."
+
+yapay_zeka:
+  adi: "PetSiseAI"
+  dil: "Türkçe"
+  sadece_adi_yazilinca_cevap_ver: true
+  tum_sunucu_sorularini_anla: true
+  minecraft_sorularini_anla: true
+  sunucu_durumunu_kontrol_et: true
+  bilinmeyen_bilgileri_uydurma: true
+  samimi: true
+  kisa_cevaplar: true
+  emoji_kullan: true
+
+ogrenme:
+  aktif: true
+  oyunculardan_ogren: true
+  kalici_hafiza: true
+  oyuncu_bilgilerini_kaydet: true
+  ogrendiklerini_diger_oyuncularla_paylas: true
+  supheli_bilgileri_kontrol_et: true
+  celiskili_bilgileri_onaya_gonder: true
+  yetkili_onayi_gerekli: true
+  yetkili: "osuranta6731"
+
+arastirma:
+  aktif: true
+  internetten_arastir: true
+  minecraft_bilgilerini_arastir: true
+  bilinmeyen_sorulari_arastir: true
+  kaynaklari_kontrol_et: true
+  buldugu_bilgileri_hafizaya_al: true
+  dogrulanmamis_bilgileri_kesin_diye_soyleme: true
+
+yonetici:
+  aktif: true
+  oyuncu_adi: "PetSiseAI"
+  yetkiler:
+    kurallari_kontrol_et: true
+    uyari_ver: true
+    kick: true
+    ban: true
+    mute: true
+    ceza_nedeni_yaz: true
+    ceza_gecmisini_kaydet: true
+
+  koruma:
+    kurucu: "bkank_kaan"
+    admin: "osuranta6731"
+    yetkililere_ceza_verme: false
+    kanitsiz_ceza_verme: false
+    supheli_durumda_admin_onayi: true
+
+  cezalar:
+    ilk_ihlal: "uyari"
+    tekrar_ihlal: "ceza"
+    her_cezayi_raporla: true
+    rapor_kanali: "sohbet"
+
+guvenlik:
+  sifreleri_kaydetme: true
+  kisisel_bilgileri_ogrenme: false
+  oyuncu_komutlariyla_ayar_degistirme: false
+  yetkili_onayi_olmadan_sunucu_bilgisi_degistirme: false
+
+cevaplama:
+  bilinmeyen: "Bu bilgiyi henüz bilmiyorum. Araştırmayı deneyeyim!"
+  ogrenme: "Teşekkürler! Bu bilgiyi öğrenmek için kaydettim."
+  arastirma: "Bir saniye, bunu araştırıyorum! 🔎"
