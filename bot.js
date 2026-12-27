@@ -60,16 +60,23 @@ function authorized(req) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = "";
+    let rejected = false;
 
     req.on("data", chunk => {
+      if (rejected) return;
+
       body += chunk;
+
       if (body.length > 20000) {
+        rejected = true;
         reject(new Error("İstek çok büyük."));
         req.destroy();
       }
     });
 
     req.on("end", () => {
+      if (rejected) return;
+
       try {
         resolve(JSON.parse(body || "{}"));
       } catch {
@@ -240,7 +247,7 @@ Yalnızca JSON döndür:
 }
 
 Yetkiler:
-- mute: İleride güvenli Minecraft bağlantısıyla uygulayabilir.
+- mute: Henüz uygulanamaz, yalnızca öneri oluşturur.
 - kick: Adminlere önerir, kendisi uygulamaz.
 - ban: Adminlere önerir, kendisi uygulamaz.
 - warn: Uyarı önerir.
@@ -286,29 +293,47 @@ Belirsiz durumlarda none seç.
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
+  let pathname;
+
+  try {
+    pathname = new URL(
+      req.url,
+      `http://${req.headers.host || "localhost"}`
+    ).pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return send(res, 400, { error: "Geçersiz adres." });
+  }
+
+  // Sağlık kontrolü herkese açık.
+  if (req.method === "GET" && pathname === "/health") {
     return send(res, 200, {
       online: true,
       name: "PetSiseAI",
-      provider: "Groq"
+      provider: "Groq",
+      model: MODEL
     });
   }
 
+  // Diğer bütün işlemler token gerektirir.
   if (!authorized(req)) {
     return send(res, 401, { error: "Yetkisiz erişim." });
   }
 
   try {
+    if (req.method !== "POST") {
+      return send(res, 405, { error: "Bu yöntem desteklenmiyor." });
+    }
+
     const body = await readBody(req);
     let result;
 
-    if (req.method === "POST" && req.url === "/chat") {
+    if (pathname === "/chat") {
       result = await handleChat(body);
-    } else if (req.method === "POST" && req.url === "/teach") {
+    } else if (pathname === "/teach") {
       result = handleTeach(body);
-    } else if (req.method === "POST" && req.url === "/approve") {
+    } else if (pathname === "/approve") {
       result = handleApprove(body);
-    } else if (req.method === "POST" && req.url === "/moderate") {
+    } else if (pathname === "/moderate") {
       result = await handleModeration(body);
     } else {
       return send(res, 404, { error: "Adres bulunamadı." });
