@@ -5,6 +5,12 @@ const path = require("path");
 const crypto = require("crypto");
 const mineflayer = require("mineflayer");
 
+const { pathfinder, Movements, goals } =
+  require("mineflayer-pathfinder");
+
+const collectBlock = require("mineflayer-collectblock").plugin;
+const { Vec3 } = require("vec3");
+
 const PORT = Number(process.env.PORT || 3000);
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const ACCESS_TOKEN = process.env.PETSISE_TOKEN;
@@ -287,15 +293,34 @@ Belirsiz durumlarda none seç.
 let mcBot = null;
 let mcCheckInterval = null;
 let mcStarting = false;
-let authSent = false;
 
+let authSent = false;
 let rtpStarted = false;
-let exploring = false;
-let explorationTimer = null;
-let explorationStopTimer = null;
+let miningActive = false;
+let miningBusy = false;
+let miningGeneration = 0;
 
 const playerCooldowns = new Map();
 const recentMessages = new Map();
+
+const ORE_NAMES = [
+  "coal_ore",
+  "deepslate_coal_ore",
+  "iron_ore",
+  "deepslate_iron_ore",
+  "copper_ore",
+  "deepslate_copper_ore",
+  "gold_ore",
+  "deepslate_gold_ore",
+  "redstone_ore",
+  "deepslate_redstone_ore",
+  "lapis_ore",
+  "deepslate_lapis_ore",
+  "diamond_ore",
+  "deepslate_diamond_ore",
+  "emerald_ore",
+  "deepslate_emerald_ore"
+];
 
 function realPlayerCount() {
   if (!mcBot) return 0;
@@ -305,24 +330,15 @@ function realPlayerCount() {
     .length;
 }
 
-function stopExploration() {
-  if (explorationTimer) {
-    clearTimeout(explorationTimer);
-    explorationTimer = null;
-  }
-
-  if (explorationStopTimer) {
-    clearTimeout(explorationStopTimer);
-    explorationStopTimer = null;
-  }
+function stopMining() {
+  miningActive = false;
+  miningGeneration++;
 
   if (mcBot) {
     try {
-      mcBot.clearControlStates();
+      mcBot.pathfinder.stop();
     } catch {}
   }
-
-  exploring = false;
 }
 
 function stopMinecraftBot(reason) {
@@ -330,7 +346,7 @@ function stopMinecraftBot(reason) {
 
   console.log("PetSiseAI ayrılıyor:", reason);
 
-  stopExploration();
+  stopMining();
 
   if (mcCheckInterval) {
     clearInterval(mcCheckInterval);
@@ -390,9 +406,8 @@ function findPlayerByUUID(bot, sender) {
 
 function extractPlayerMessage(bot, raw) {
   const message = cleanMessage(raw);
-  const players = Object.keys(bot.players || {});
 
-  for (const username of players) {
+  for (const username of Object.keys(bot.players || {})) {
     if (username.toLowerCase() === MC_USERNAME.toLowerCase()) continue;
 
     const escaped = escapeRegex(username);
@@ -414,9 +429,290 @@ function extractPlayerMessage(bot, raw) {
   return null;
 }
 
-// Botun kısa süre yürümesini sağlar.
-// Bu hareket, sunucunun sohbet anti-spam kontrolüne yardımcı olabilir.
-function moveBriefly(bot, duration = 1800) {
+// ----------------------------------
+// GÜVENLİ HAREKET
+// ----------------------------------
+
+function configureMovements(bot) {
+  const movements = new Movements(bot);
+
+  // Düşme ve tehlikeli hareket risklerini azalt.
+  movements.allowParkour = false;
+  movements.allow1by1towers = false;
+  movements.allowSprinting = false;
+  movements.dontCreateFlow = true;
+  movements.dontMineUnderFallingBlock = true;
+
+  // Yol bulurken rastgele blok kırmasın.
+  movements.canDig = false;
+
+  bot.pathfinder.setMovements(movements);
+
+  if (bot.collectBlock) {
+    bot.collectBlock.movements = movements;
+  }
+
+  console.log("Güvenli hareket ayarları yüklendi.");
+}
+
+// Güvenli zemin kontrolü.
+function isSafePosition(bot, x, y, z) {
+  const feet = bot.blockAt(new Vec3(x, y, z));
+  const head = bot.blockAt(new Vec3(x, y + 1, z));
+  const ground = bot.blockAt(new Vec3(x, y - 1, z));
+
+  if (!feet || !head || !ground) return false;
+
+  if (feet.boundingBox !== "empty") return false;
+  if (head.boundingBox !== "empty") return false;
+  if (ground.boundingBox !== "block") return false;
+
+  const dangerous = [
+    "water",
+    "flowing_water",
+    "lava",
+    "flowing_lava",
+    "fire",
+    "soul_fire",
+    "cactus",
+    "magma_block"
+  ];
+
+  if (
+    dangerous.includes(feet.name) ||
+    dangerous.includes(head.name) ||
+    dangerous.includes(ground.name)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+// Rastgele ama güvenli bir yürüyüş noktası bul.
+function findSafeWalkPosition(bot) {
+  if (!bot.entity) return null;
+
+  const origin = bot.entity.position;
+  const baseX = Math.floor(origin.x);
+  const baseY = Math.floor(origin.y);
+  const baseZ = Math.floor(origin.z);
+
+  const candidates = [];
+
+  for (let i = 0; i < 35; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const distance = 4 + Math.random() * 10;
+
+    const x = Math.floor(baseX + Math.cos(angle) * distance);
+    const z = Math.floor(baseZ + Math.sin(angle) * distance);
+
+    for (const y of [baseY, baseY - 1, baseY + 1]) {
+      if (isSafePosition(bot, x, y, z)) {
+        candidates.push(new Vec3(x, y, z));
+      }
+    }
+  }
+
+  if (!candidates.length) return null;
+
+  return candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+async function safeExplore(bot, generation) {
+  if (
+    mcBot !== bot ||
+    !miningActive ||
+    generation !== miningGeneration
+  ) {
+    return;
+  }
+
+  const target = findSafeWalkPosition(bot);
+
+  if (!target) {
+    console.log("Güvenli yürüyüş noktası bulunamadı.");
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    return;
+  }
+
+  try {
+    console.log(
+      "Keşif hedefi:",
+      target.x,
+      target.y,
+      target.z
+    );
+
+    await bot.pathfinder.goto(
+      new goals.GoalNear(
+        target.x,
+        target.y,
+        target.z,
+        1
+      )
+    );
+  } catch (error) {
+    console.log("Güvenli yürüyüş iptal:", error.message);
+  }
+}
+
+// ----------------------------------
+// MADEN BULMA VE KAZMA
+// ----------------------------------
+
+function getOreIds(bot) {
+  const ids = [];
+
+  for (const name of ORE_NAMES) {
+    const block = bot.registry.blocksByName[name];
+
+    if (block && typeof block.id === "number") {
+      ids.push(block.id);
+    }
+  }
+
+  return ids;
+}
+
+function findNearestOre(bot) {
+  if (!bot.entity) return null;
+
+  const ids = getOreIds(bot);
+
+  if (!ids.length) {
+    console.log("Bu sürümde maden blokları bulunamadı.");
+    return null;
+  }
+
+  const positions = bot.findBlocks({
+    matching: ids,
+    maxDistance: 48,
+    count: 30,
+    useExtraInfo: block => block && block.name
+  });
+
+  if (!positions || !positions.length) return null;
+
+  const blocks = positions
+    .map(position => bot.blockAt(position))
+    .filter(block => block && ORE_NAMES.includes(block.name));
+
+  blocks.sort((a, b) => {
+    const da = bot.entity.position.distanceTo(a.position);
+    const db = bot.entity.position.distanceTo(b.position);
+    return da - db;
+  });
+
+  return blocks[0] || null;
+}
+
+function hasMiningPickaxe(bot) {
+  return bot.inventory.items().some(item =>
+    /_(pickaxe)$/.test(item.name)
+  );
+}
+
+function getInventorySummary(bot) {
+  return bot.inventory.items()
+    .map(item => `${item.name} x${item.count}`)
+    .join(", ");
+}
+
+async function mineOneOre(bot, block, generation) {
+  if (mcBot !== bot || generation !== miningGeneration) return;
+
+  console.log(
+    "Maden bulundu:",
+    block.name,
+    block.position
+  );
+
+  if (!hasMiningPickaxe(bot)) {
+    console.log("Kazma bulunamadı. Madencilik durduruluyor.");
+    bot.chat("Madencilik yapamıyorum, kazmam kalmamış!");
+    stopMining();
+    return;
+  }
+
+  try {
+    console.log("Madene doğru güvenli yol aranıyor...");
+
+    await bot.collectBlock.collect(block);
+
+    if (mcBot !== bot || generation !== miningGeneration) return;
+
+    console.log("Maden toplandı:", block.name);
+    console.log("Envanter:", getInventorySummary(bot));
+
+  } catch (error) {
+    console.error("Maden kazma hatası:", error.message);
+  }
+}
+
+async function miningLoop(bot, generation) {
+  if (
+    mcBot !== bot ||
+    !miningActive ||
+    generation !== miningGeneration ||
+    miningBusy
+  ) {
+    return;
+  }
+
+  miningBusy = true;
+
+  try {
+    const ore = findNearestOre(bot);
+
+    if (ore) {
+      await mineOneOre(bot, ore, generation);
+    } else {
+      console.log("Yakında maden yok. Güvenli keşif yapılıyor...");
+      await safeExplore(bot, generation);
+    }
+
+  } catch (error) {
+    console.error("Madencilik döngüsü hatası:", error.message);
+
+  } finally {
+    miningBusy = false;
+  }
+
+  if (
+    mcBot === bot &&
+    miningActive &&
+    generation === miningGeneration
+  ) {
+    setTimeout(() => {
+      miningLoop(bot, generation);
+    }, 2000);
+  }
+}
+
+function startMining(bot) {
+  if (mcBot !== bot || miningActive) return;
+
+  if (!bot.entity) {
+    console.log("Bot henüz dünyada değil.");
+    return;
+  }
+
+  miningActive = true;
+  const generation = ++miningGeneration;
+
+  console.log("Madencilik ve keşif sistemi başlatıldı!");
+  console.log("Kazma kontrolü:", hasMiningPickaxe(bot));
+  console.log("Envanter:", getInventorySummary(bot));
+
+  miningLoop(bot, generation);
+}
+
+// ----------------------------------
+// RTP
+// ----------------------------------
+
+async function moveBriefly(bot, duration = 1800) {
   return new Promise(resolve => {
     if (mcBot !== bot || !bot.entity) return resolve();
 
@@ -438,97 +734,43 @@ function moveBriefly(bot, duration = 1800) {
   });
 }
 
-// AuthMe girişinden sonra RTP komutunu gönderir.
 async function startRTP(bot) {
   if (mcBot !== bot || rtpStarted) return;
 
   rtpStarted = true;
 
-  console.log("AuthMe sonrası kısa hareket başlıyor...");
+  console.log("RTP öncesi kısa hareket...");
 
   await moveBriefly(bot, 1800);
-
   if (mcBot !== bot) return;
 
   await new Promise(resolve => setTimeout(resolve, 2500));
-
   if (mcBot !== bot) return;
 
-  const oldPosition = bot.entity
-    ? bot.entity.position.clone()
-    : null;
+  const oldPosition = bot.entity.position.clone();
 
   console.log("RTP komutu gönderiliyor...");
   bot.chat("/rtp");
 
-  console.log("RTP komutu gönderildi. Işınlanma bekleniyor...");
-
-  // RTP işleminin tamamlanması için bekle.
   await new Promise(resolve => setTimeout(resolve, 10000));
-
   if (mcBot !== bot) return;
 
-  if (oldPosition && bot.entity) {
-    const newPosition = bot.entity.position;
-    const distance = oldPosition.distanceTo(newPosition);
+  const distance = oldPosition.distanceTo(bot.entity.position);
 
-    console.log("RTP sonrası konum değişimi:", distance.toFixed(2), "blok");
-  }
+  console.log(
+    "RTP sonrası konum değişimi:",
+    distance.toFixed(2),
+    "blok"
+  );
 
-  console.log("PetSiseAI keşif yürüyüşüne başlıyor!");
+  console.log("RTP tamamlandı. Madencilik başlatılıyor!");
 
-  startExploration(bot);
+  startMining(bot);
 }
 
-// RTP sonrasında rastgele yönlere yürür.
-function startExploration(bot) {
-  if (mcBot !== bot || exploring) return;
-
-  exploring = true;
-
-  function walkAgain() {
-    if (mcBot !== bot || !bot.entity || !exploring) {
-      stopExploration();
-      return;
-    }
-
-    try {
-      // Rastgele bir yöne dön.
-      const yaw = Math.random() * Math.PI * 2;
-      const pitch = 0;
-
-      bot.look(yaw, pitch, true);
-
-      // İleri yürü.
-      bot.setControlState("forward", true);
-
-      // Ara sıra koşmadan, kısa süreli keşif.
-      const walkDuration = 2500 + Math.floor(Math.random() * 3500);
-
-      explorationStopTimer = setTimeout(() => {
-        if (mcBot !== bot) return;
-
-        try {
-          bot.clearControlStates();
-        } catch {}
-
-        // Biraz bekle, sonra başka yöne dön.
-        explorationTimer = setTimeout(() => {
-          if (mcBot === bot && exploring) {
-            walkAgain();
-          }
-        }, 1000 + Math.floor(Math.random() * 2000));
-
-      }, walkDuration);
-
-    } catch (error) {
-      console.error("Keşif yürüyüşü hatası:", error.message);
-      stopExploration();
-    }
-  }
-
-  walkAgain();
-}
+// ----------------------------------
+// SOHBET
+// ----------------------------------
 
 async function processPlayerMessage(bot, username, message, source) {
   if (mcBot !== bot || !username || !message) return;
@@ -554,18 +796,13 @@ async function processPlayerMessage(bot, username, message, source) {
 
   const last = playerCooldowns.get(username) || 0;
 
-  if (now - last < 8000) {
-    console.log("Oyuncu bekleme süresinde:", username);
-    return;
-  }
+  if (now - last < 8000) return;
 
   playerCooldowns.set(username, now);
 
   console.log(`MESAJ YAKALANDI [${source}]: ${username}: ${message}`);
 
   try {
-    console.log("Groq API isteği gönderiliyor...");
-
     const result = await handleChat({
       player: username,
       message
@@ -579,16 +816,11 @@ async function processPlayerMessage(bot, username, message, source) {
       .replace(/\s+/g, " ")
       .trim();
 
-    if (!answer) {
-      console.log("AI boş cevap döndürdü.");
-      return;
-    }
-
-    console.log("AI CEVABI:", answer);
+    if (!answer) return;
 
     bot.chat(answer.slice(0, 240));
 
-    console.log("Minecraft sohbetine cevap gönderildi.");
+    console.log("AI cevabı gönderildi.");
 
   } catch (error) {
     console.error("Minecraft AI cevap hatası:", error.message);
@@ -598,6 +830,10 @@ async function processPlayerMessage(bot, username, message, source) {
     }
   }
 }
+
+// ----------------------------------
+// BOT BAŞLATMA
+// ----------------------------------
 
 function startMinecraftBot() {
   if (!MC_ENABLED) {
@@ -618,7 +854,8 @@ function startMinecraftBot() {
   mcStarting = true;
   authSent = false;
   rtpStarted = false;
-  exploring = false;
+  miningActive = false;
+  miningBusy = false;
 
   console.log("PetSiseAI Minecraft'a bağlanıyor...");
 
@@ -631,6 +868,10 @@ function startMinecraftBot() {
       username: MC_USERNAME,
       auth: "offline"
     });
+
+    bot.loadPlugin(pathfinder);
+    bot.loadPlugin(collectBlock);
+
   } catch (error) {
     mcStarting = false;
     throw error;
@@ -646,6 +887,8 @@ function startMinecraftBot() {
   bot.on("spawn", () => {
     console.log("PetSiseAI dünyaya girdi.");
 
+    configureMovements(bot);
+
     if (!authSent) {
       authSent = true;
 
@@ -655,14 +898,19 @@ function startMinecraftBot() {
         bot.chat(`/login ${MC_PASSWORD}`);
         console.log("AuthMe giriş komutu gönderildi.");
 
-        // AuthMe girişinden sonra RTP akışını başlat.
         setTimeout(() => {
-          if (mcBot === bot) {
-            startRTP(bot);
-          }
+          if (mcBot === bot) startRTP(bot);
         }, 5000);
 
       }, 2500);
+
+    } else if (rtpStarted) {
+      // Ölüm sonrası yeniden doğarsa keşfe devam et.
+      console.log("Yeniden doğdu. Madencilik yeniden başlatılıyor.");
+
+      setTimeout(() => {
+        if (mcBot === bot) startMining(bot);
+      }, 3000);
     }
 
     setTimeout(() => {
@@ -676,6 +924,11 @@ function startMinecraftBot() {
         }, 30000);
       }
     }, 8000);
+  });
+
+  bot.on("death", () => {
+    console.log("PetSiseAI öldü. Yeniden doğması bekleniyor.");
+    stopMining();
   });
 
   bot.on("playerJoined", player => {
@@ -696,12 +949,6 @@ function startMinecraftBot() {
   });
 
   bot.on("messagestr", (message, position, jsonMsg) => {
-    console.log("[HAM MESSAGESTR]", {
-      message: String(message),
-      position: String(position),
-      json: jsonMsg ? jsonMsg.toString() : null
-    });
-
     if (String(position) !== "chat") return;
 
     const parsed = extractPlayerMessage(bot, message);
@@ -736,15 +983,7 @@ function startMinecraftBot() {
 
     const username = findPlayerByUUID(bot, sender);
 
-    if (!username) {
-      console.log(
-        "Mesaj gönderen oyuncu bulunamadı. UUID:",
-        String(sender)
-      );
-      return;
-    }
-
-    console.log("Mesaj gönderen oyuncu:", username);
+    if (!username) return;
 
     processPlayerMessage(
       bot,
@@ -768,7 +1007,7 @@ function startMinecraftBot() {
       reason || "Bilinmiyor"
     );
 
-    stopExploration();
+    stopMining();
 
     if (mcCheckInterval) {
       clearInterval(mcCheckInterval);
@@ -780,6 +1019,7 @@ function startMinecraftBot() {
     mcStarting = false;
     authSent = false;
     rtpStarted = false;
+    miningBusy = false;
   });
 
   return {
@@ -824,7 +1064,7 @@ const server = http.createServer(async (req, res) => {
       provider: "Groq",
       model: MODEL,
       minecraftBot: mcBot ? "connected" : "disconnected",
-      exploring
+      mining: miningActive
     });
   }
 
@@ -839,7 +1079,8 @@ const server = http.createServer(async (req, res) => {
         username: MC_USERNAME,
         realPlayers: realPlayerCount(),
         rtpStarted,
-        exploring
+        mining: miningActive,
+        miningBusy
       });
     }
 
