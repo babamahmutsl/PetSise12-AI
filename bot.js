@@ -343,6 +343,27 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// UUID bilgisinden oyuncu adını bulur.
+function findPlayerByUUID(bot, sender) {
+  if (!sender) return null;
+
+  const wanted = String(sender).replace(/-/g, "").toLowerCase();
+
+  for (const [username, player] of Object.entries(bot.players || {})) {
+    if (!player || !player.uuid) continue;
+
+    const current = String(player.uuid)
+      .replace(/-/g, "")
+      .toLowerCase();
+
+    if (current === wanted) {
+      return username;
+    }
+  }
+
+  return null;
+}
+
 function extractPlayerMessage(bot, raw) {
   const message = cleanMessage(raw);
   const players = Object.keys(bot.players || {});
@@ -375,17 +396,22 @@ async function processPlayerMessage(bot, username, message, source) {
 
   if (username.toLowerCase() === MC_USERNAME.toLowerCase()) return;
 
+  message = cleanMessage(message);
+
   if (!message.toLowerCase().includes("petsiseai")) return;
 
   const now = Date.now();
   const key = `${username.toLowerCase()}:${message.toLowerCase()}`;
 
-  if (now - (recentMessages.get(key) || 0) < 4000) return;
+  // Aynı mesaj farklı Mineflayer olaylarından gelirse bir kere işler.
+  if (now - (recentMessages.get(key) || 0) < 10000) return;
 
   recentMessages.set(key, now);
 
   for (const [oldKey, timestamp] of recentMessages.entries()) {
-    if (now - timestamp > 20000) recentMessages.delete(oldKey);
+    if (now - timestamp > 30000) {
+      recentMessages.delete(oldKey);
+    }
   }
 
   const last = playerCooldowns.get(username) || 0;
@@ -402,7 +428,10 @@ async function processPlayerMessage(bot, username, message, source) {
   try {
     console.log("Groq API isteği gönderiliyor...");
 
-    const result = await handleChat({ player: username, message });
+    const result = await handleChat({
+      player: username,
+      message
+    });
 
     if (mcBot !== bot || result.ignored || !result.answer) return;
 
@@ -412,7 +441,10 @@ async function processPlayerMessage(bot, username, message, source) {
       .replace(/\s+/g, " ")
       .trim();
 
-    if (!answer) return;
+    if (!answer) {
+      console.log("AI boş cevap döndürdü.");
+      return;
+    }
 
     console.log("AI CEVABI:", answer);
 
@@ -430,11 +462,19 @@ async function processPlayerMessage(bot, username, message, source) {
 }
 
 function startMinecraftBot() {
-  if (!MC_ENABLED) throw new Error("MINECRAFT_BOT_ENABLED true olmalı.");
-  if (!MC_PASSWORD) throw new Error("MINECRAFT_PASSWORD eksik.");
+  if (!MC_ENABLED) {
+    throw new Error("MINECRAFT_BOT_ENABLED true olmalı.");
+  }
+
+  if (!MC_PASSWORD) {
+    throw new Error("MINECRAFT_PASSWORD eksik.");
+  }
 
   if (mcBot || mcStarting) {
-    return { success: true, message: "Bot zaten çalışıyor veya bağlanıyor." };
+    return {
+      success: true,
+      message: "Bot zaten çalışıyor veya bağlanıyor."
+    };
   }
 
   mcStarting = true;
@@ -502,20 +542,22 @@ function startMinecraftBot() {
     }, 2000);
   });
 
-  // 1. Normal sohbet
+  // Normal sohbet olayı
   bot.on("chat", (username, message) => {
     console.log("[HAM CHAT]", username, "=>", message);
 
     processPlayerMessage(bot, username, message, "chat");
   });
 
-  // 2. LPC dahil biçimlendirilmiş metin
+  // Biçimlendirilmiş mesaj olayı
   bot.on("messagestr", (message, position, jsonMsg) => {
     console.log("[HAM MESSAGESTR]", {
       message: String(message),
       position: String(position),
       json: jsonMsg ? jsonMsg.toString() : null
     });
+
+    if (String(position) !== "chat") return;
 
     const parsed = extractPlayerMessage(bot, message);
 
@@ -529,7 +571,7 @@ function startMinecraftBot() {
     }
   });
 
-  // 3. Ham JSON mesaj olayı
+  // HAM MESAJ: UUID ile oyuncu adını eşleştirir.
   bot.on("message", (jsonMsg, position, sender, verified) => {
     let raw = "";
 
@@ -542,9 +584,36 @@ function startMinecraftBot() {
     console.log("[HAM MESSAGE]", {
       position: String(position),
       sender: sender ? String(sender) : null,
-      verified: verified,
+      verified,
       text: raw
     });
+
+    // Sistem mesajlarını işleme.
+    if (String(position) !== "chat") return;
+
+    // Gönderen UUID'sinden oyuncu adını bul.
+    const username = findPlayerByUUID(bot, sender);
+
+    if (!username) {
+      console.log(
+        "Mesaj gönderen oyuncu bulunamadı. UUID:",
+        String(sender)
+      );
+      console.log(
+        "Çevrimiçi oyuncular:",
+        Object.keys(bot.players || {})
+      );
+      return;
+    }
+
+    console.log("Mesaj gönderen oyuncu:", username);
+
+    processPlayerMessage(
+      bot,
+      username,
+      raw,
+      "message-uuid"
+    );
   });
 
   bot.on("kicked", reason => {
@@ -556,7 +625,10 @@ function startMinecraftBot() {
   });
 
   bot.on("end", reason => {
-    console.log("Minecraft bağlantısı kapandı:", reason || "Bilinmiyor");
+    console.log(
+      "Minecraft bağlantısı kapandı:",
+      reason || "Bilinmiyor"
+    );
 
     if (mcCheckInterval) {
       clearInterval(mcCheckInterval);
@@ -582,7 +654,10 @@ function startMinecraftBot() {
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization"
+  );
   res.setHeader("Access-Control-Max-Age", "86400");
 
   if (req.method === "OPTIONS") {
@@ -629,7 +704,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method !== "POST") {
-      return send(res, 405, { error: "Bu yöntem desteklenmiyor." });
+      return send(res, 405, {
+        error: "Bu yöntem desteklenmiyor."
+      });
     }
 
     const body = await readBody(req);
@@ -644,14 +721,18 @@ const server = http.createServer(async (req, res) => {
     } else if (pathname === "/moderate") {
       result = await handleModeration(body);
     } else {
-      return send(res, 404, { error: "Adres bulunamadı." });
+      return send(res, 404, {
+        error: "Adres bulunamadı."
+      });
     }
 
     send(res, 200, result);
 
   } catch (error) {
     console.error(error);
-    send(res, 400, { error: error.message });
+    send(res, 400, {
+      error: error.message
+    });
   }
 });
 
@@ -664,7 +745,10 @@ server.listen(PORT, "0.0.0.0", () => {
     try {
       startMinecraftBot();
     } catch (error) {
-      console.error("Minecraft başlatma hatası:", error.message);
+      console.error(
+        "Minecraft başlatma hatası:",
+        error.message
+      );
     }
   } else {
     console.log("Minecraft botu devre dışı.");
