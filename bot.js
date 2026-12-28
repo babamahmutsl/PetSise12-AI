@@ -289,6 +289,11 @@ let mcCheckInterval = null;
 let mcStarting = false;
 let authSent = false;
 
+let rtpStarted = false;
+let exploring = false;
+let explorationTimer = null;
+let explorationStopTimer = null;
+
 const playerCooldowns = new Map();
 const recentMessages = new Map();
 
@@ -300,10 +305,32 @@ function realPlayerCount() {
     .length;
 }
 
+function stopExploration() {
+  if (explorationTimer) {
+    clearTimeout(explorationTimer);
+    explorationTimer = null;
+  }
+
+  if (explorationStopTimer) {
+    clearTimeout(explorationStopTimer);
+    explorationStopTimer = null;
+  }
+
+  if (mcBot) {
+    try {
+      mcBot.clearControlStates();
+    } catch {}
+  }
+
+  exploring = false;
+}
+
 function stopMinecraftBot(reason) {
   if (!mcBot) return;
 
   console.log("PetSiseAI ayrılıyor:", reason);
+
+  stopExploration();
 
   if (mcCheckInterval) {
     clearInterval(mcCheckInterval);
@@ -343,7 +370,6 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// UUID bilgisinden oyuncu adını bulur.
 function findPlayerByUUID(bot, sender) {
   if (!sender) return null;
 
@@ -356,9 +382,7 @@ function findPlayerByUUID(bot, sender) {
       .replace(/-/g, "")
       .toLowerCase();
 
-    if (current === wanted) {
-      return username;
-    }
+    if (current === wanted) return username;
   }
 
   return null;
@@ -372,7 +396,6 @@ function extractPlayerMessage(bot, raw) {
     if (username.toLowerCase() === MC_USERNAME.toLowerCase()) continue;
 
     const escaped = escapeRegex(username);
-
     const pattern = new RegExp(
       `(?:^|\\s)${escaped}\\s*(?::|»|>|→|-)\\s*(.+)$`,
       "i"
@@ -391,6 +414,122 @@ function extractPlayerMessage(bot, raw) {
   return null;
 }
 
+// Botun kısa süre yürümesini sağlar.
+// Bu hareket, sunucunun sohbet anti-spam kontrolüne yardımcı olabilir.
+function moveBriefly(bot, duration = 1800) {
+  return new Promise(resolve => {
+    if (mcBot !== bot || !bot.entity) return resolve();
+
+    try {
+      bot.setControlState("forward", true);
+    } catch {
+      return resolve();
+    }
+
+    setTimeout(() => {
+      if (mcBot === bot) {
+        try {
+          bot.clearControlStates();
+        } catch {}
+      }
+
+      resolve();
+    }, duration);
+  });
+}
+
+// AuthMe girişinden sonra RTP komutunu gönderir.
+async function startRTP(bot) {
+  if (mcBot !== bot || rtpStarted) return;
+
+  rtpStarted = true;
+
+  console.log("AuthMe sonrası kısa hareket başlıyor...");
+
+  await moveBriefly(bot, 1800);
+
+  if (mcBot !== bot) return;
+
+  await new Promise(resolve => setTimeout(resolve, 2500));
+
+  if (mcBot !== bot) return;
+
+  const oldPosition = bot.entity
+    ? bot.entity.position.clone()
+    : null;
+
+  console.log("RTP komutu gönderiliyor...");
+  bot.chat("/rtp");
+
+  console.log("RTP komutu gönderildi. Işınlanma bekleniyor...");
+
+  // RTP işleminin tamamlanması için bekle.
+  await new Promise(resolve => setTimeout(resolve, 10000));
+
+  if (mcBot !== bot) return;
+
+  if (oldPosition && bot.entity) {
+    const newPosition = bot.entity.position;
+    const distance = oldPosition.distanceTo(newPosition);
+
+    console.log("RTP sonrası konum değişimi:", distance.toFixed(2), "blok");
+  }
+
+  console.log("PetSiseAI keşif yürüyüşüne başlıyor!");
+
+  startExploration(bot);
+}
+
+// RTP sonrasında rastgele yönlere yürür.
+function startExploration(bot) {
+  if (mcBot !== bot || exploring) return;
+
+  exploring = true;
+
+  function walkAgain() {
+    if (mcBot !== bot || !bot.entity || !exploring) {
+      stopExploration();
+      return;
+    }
+
+    try {
+      // Rastgele bir yöne dön.
+      const yaw = Math.random() * Math.PI * 2;
+      const pitch = 0;
+
+      bot.look(yaw, pitch, true);
+
+      // İleri yürü.
+      bot.setControlState("forward", true);
+
+      // Ara sıra koşmadan, kısa süreli keşif.
+      const walkDuration = 2500 + Math.floor(Math.random() * 3500);
+
+      explorationStopTimer = setTimeout(() => {
+        if (mcBot !== bot) return;
+
+        try {
+          bot.clearControlStates();
+        } catch {}
+
+        // Biraz bekle, sonra başka yöne dön.
+        explorationTimer = setTimeout(() => {
+          if (mcBot === bot && exploring) {
+            walkAgain();
+          }
+        }, 1000 + Math.floor(Math.random() * 2000));
+
+      }, walkDuration);
+
+    } catch (error) {
+      console.error("Keşif yürüyüşü hatası:", error.message);
+      stopExploration();
+    }
+  }
+
+  walkAgain();
+}
+
 async function processPlayerMessage(bot, username, message, source) {
   if (mcBot !== bot || !username || !message) return;
 
@@ -403,7 +542,6 @@ async function processPlayerMessage(bot, username, message, source) {
   const now = Date.now();
   const key = `${username.toLowerCase()}:${message.toLowerCase()}`;
 
-  // Aynı mesaj farklı Mineflayer olaylarından gelirse bir kere işler.
   if (now - (recentMessages.get(key) || 0) < 10000) return;
 
   recentMessages.set(key, now);
@@ -479,6 +617,8 @@ function startMinecraftBot() {
 
   mcStarting = true;
   authSent = false;
+  rtpStarted = false;
+  exploring = false;
 
   console.log("PetSiseAI Minecraft'a bağlanıyor...");
 
@@ -514,6 +654,14 @@ function startMinecraftBot() {
 
         bot.chat(`/login ${MC_PASSWORD}`);
         console.log("AuthMe giriş komutu gönderildi.");
+
+        // AuthMe girişinden sonra RTP akışını başlat.
+        setTimeout(() => {
+          if (mcBot === bot) {
+            startRTP(bot);
+          }
+        }, 5000);
+
       }, 2500);
     }
 
@@ -542,14 +690,11 @@ function startMinecraftBot() {
     }, 2000);
   });
 
-  // Normal sohbet olayı
   bot.on("chat", (username, message) => {
     console.log("[HAM CHAT]", username, "=>", message);
-
     processPlayerMessage(bot, username, message, "chat");
   });
 
-  // Biçimlendirilmiş mesaj olayı
   bot.on("messagestr", (message, position, jsonMsg) => {
     console.log("[HAM MESSAGESTR]", {
       message: String(message),
@@ -571,7 +716,6 @@ function startMinecraftBot() {
     }
   });
 
-  // HAM MESAJ: UUID ile oyuncu adını eşleştirir.
   bot.on("message", (jsonMsg, position, sender, verified) => {
     let raw = "";
 
@@ -588,20 +732,14 @@ function startMinecraftBot() {
       text: raw
     });
 
-    // Sistem mesajlarını işleme.
     if (String(position) !== "chat") return;
 
-    // Gönderen UUID'sinden oyuncu adını bul.
     const username = findPlayerByUUID(bot, sender);
 
     if (!username) {
       console.log(
         "Mesaj gönderen oyuncu bulunamadı. UUID:",
         String(sender)
-      );
-      console.log(
-        "Çevrimiçi oyuncular:",
-        Object.keys(bot.players || {})
       );
       return;
     }
@@ -630,6 +768,8 @@ function startMinecraftBot() {
       reason || "Bilinmiyor"
     );
 
+    stopExploration();
+
     if (mcCheckInterval) {
       clearInterval(mcCheckInterval);
       mcCheckInterval = null;
@@ -639,6 +779,7 @@ function startMinecraftBot() {
 
     mcStarting = false;
     authSent = false;
+    rtpStarted = false;
   });
 
   return {
@@ -682,7 +823,8 @@ const server = http.createServer(async (req, res) => {
       name: "PetSiseAI",
       provider: "Groq",
       model: MODEL,
-      minecraftBot: mcBot ? "connected" : "disconnected"
+      minecraftBot: mcBot ? "connected" : "disconnected",
+      exploring
     });
   }
 
@@ -695,7 +837,9 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         connected: !!mcBot,
         username: MC_USERNAME,
-        realPlayers: realPlayerCount()
+        realPlayers: realPlayerCount(),
+        rtpStarted,
+        exploring
       });
     }
 
