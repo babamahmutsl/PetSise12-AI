@@ -57,12 +57,10 @@ function send(res, status, data) {
 function authorized(req) {
   const token = req.headers.authorization || "";
   const expected = `Bearer ${ACCESS_TOKEN}`;
-
   const a = Buffer.from(token);
   const b = Buffer.from(expected);
 
-  return a.length === b.length &&
-    crypto.timingSafeEqual(a, b);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function readBody(req) {
@@ -72,7 +70,6 @@ function readBody(req) {
 
     req.on("data", chunk => {
       if (rejected) return;
-
       body += chunk;
 
       if (body.length > 20000) {
@@ -84,7 +81,6 @@ function readBody(req) {
 
     req.on("end", () => {
       if (rejected) return;
-
       try {
         resolve(JSON.parse(body || "{}"));
       } catch {
@@ -122,9 +118,7 @@ async function askAI(messages, jsonMode = false) {
   const result = await response.json();
 
   if (!response.ok) {
-    throw new Error(
-      result.error?.message || "Groq API bağlantı hatası."
-    );
+    throw new Error(result.error?.message || "Groq API bağlantı hatası.");
   }
 
   return result.choices[0].message.content;
@@ -178,9 +172,7 @@ function handleTeach(body) {
   const player = String(body.player || "Oyuncu").slice(0, 32);
   const text = String(body.text || "").trim().slice(0, 1000);
 
-  if (!text) {
-    throw new Error("Öğretilecek bilgi boş olamaz.");
-  }
+  if (!text) throw new Error("Öğretilecek bilgi boş olamaz.");
 
   const item = {
     id: crypto.randomUUID(),
@@ -201,13 +193,9 @@ function handleTeach(body) {
 }
 
 function handleApprove(body) {
-  const index = memory.pending.findIndex(
-    item => item.id === body.id
-  );
+  const index = memory.pending.findIndex(item => item.id === body.id);
 
-  if (index === -1) {
-    throw new Error("Bekleyen bilgi bulunamadı.");
-  }
+  if (index === -1) throw new Error("Bekleyen bilgi bulunamadı.");
 
   const item = memory.pending.splice(index, 1)[0];
   item.status = "approved";
@@ -299,6 +287,7 @@ Belirsiz durumlarda none seç.
 let mcBot = null;
 let mcCheckInterval = null;
 let mcStarting = false;
+let authSent = false;
 
 const playerCooldowns = new Map();
 const recentMessages = new Map();
@@ -307,9 +296,8 @@ function realPlayerCount() {
   if (!mcBot) return 0;
 
   return Object.keys(mcBot.players || {})
-    .filter(name =>
-      name.toLowerCase() !== MC_USERNAME.toLowerCase()
-    ).length;
+    .filter(name => name.toLowerCase() !== MC_USERNAME.toLowerCase())
+    .length;
 }
 
 function stopMinecraftBot(reason) {
@@ -336,7 +324,6 @@ function checkRealPlayers() {
   if (!mcBot) return;
 
   const count = realPlayerCount();
-
   console.log("Gerçek oyuncu sayısı:", count);
 
   if (count === 0) {
@@ -344,37 +331,29 @@ function checkRealPlayers() {
   }
 }
 
+function cleanMessage(value) {
+  return String(value || "")
+    .replace(/§[0-9a-fk-or]/gi, "")
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/\*\*/g, "")
+    .trim();
+}
+
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// LPC ve normal sohbet biçimlerini temizle
-function cleanMinecraftMessage(message) {
-  return String(message || "")
-    .replace(/§[0-9a-fk-or]/gi, "")
-    .replace(/\u001b\[[0-9;]*m/g, "")
-    .replace(/\*\*/g, "")
-    .replace(/<escape>/g, "")
-    .trim();
-}
-
-// LPC mesajından oyuncu adı ve mesajı çıkar
-function extractLPCMessage(bot, rawMessage) {
-  const message = cleanMinecraftMessage(rawMessage);
-
-  if (!message) return null;
-
+function extractPlayerMessage(bot, raw) {
+  const message = cleanMessage(raw);
   const players = Object.keys(bot.players || {});
 
   for (const username of players) {
-    if (username.toLowerCase() === MC_USERNAME.toLowerCase()) {
-      continue;
-    }
+    if (username.toLowerCase() === MC_USERNAME.toLowerCase()) continue;
 
-    const escapedName = escapeRegex(username);
+    const escaped = escapeRegex(username);
 
     const pattern = new RegExp(
-      `(?:^|\\s)${escapedName}\\s*(?::|»|>|→|-)\\s*(.+)$`,
+      `(?:^|\\s)${escaped}\\s*(?::|»|>|→|-)\\s*(.+)$`,
       "i"
     );
 
@@ -392,35 +371,21 @@ function extractLPCMessage(bot, rawMessage) {
 }
 
 async function processPlayerMessage(bot, username, message, source) {
-  if (mcBot !== bot) return;
-  if (!username || !message) return;
+  if (mcBot !== bot || !username || !message) return;
 
-  if (username.toLowerCase() === MC_USERNAME.toLowerCase()) {
-    return;
-  }
+  if (username.toLowerCase() === MC_USERNAME.toLowerCase()) return;
 
-  if (!message.toLowerCase().includes("petsiseai")) {
-    return;
-  }
+  if (!message.toLowerCase().includes("petsiseai")) return;
 
-  const normalizedMessage = message.trim();
-  const messageKey = `${username.toLowerCase()}:${normalizedMessage.toLowerCase()}`;
   const now = Date.now();
+  const key = `${username.toLowerCase()}:${message.toLowerCase()}`;
 
-  // chat ve messagestr aynı mesajı yakalarsa çift cevap verme
-  const previousMessage = recentMessages.get(messageKey) || 0;
+  if (now - (recentMessages.get(key) || 0) < 4000) return;
 
-  if (now - previousMessage < 3000) {
-    return;
-  }
+  recentMessages.set(key, now);
 
-  recentMessages.set(messageKey, now);
-
-  // Hafızadaki eski tekrar kayıtlarını temizle
-  for (const [key, timestamp] of recentMessages.entries()) {
-    if (now - timestamp > 15000) {
-      recentMessages.delete(key);
-    }
+  for (const [oldKey, timestamp] of recentMessages.entries()) {
+    if (now - timestamp > 20000) recentMessages.delete(oldKey);
   }
 
   const last = playerCooldowns.get(username) || 0;
@@ -432,21 +397,14 @@ async function processPlayerMessage(bot, username, message, source) {
 
   playerCooldowns.set(username, now);
 
-  console.log(
-    `LPC sohbeti yakalandı (${source}): ${username}: ${message}`
-  );
+  console.log(`MESAJ YAKALANDI [${source}]: ${username}: ${message}`);
 
   try {
-    console.log("PetSiseAI Groq'dan cevap istiyor...");
+    console.log("Groq API isteği gönderiliyor...");
 
-    const result = await handleChat({
-      player: username,
-      message
-    });
+    const result = await handleChat({ player: username, message });
 
-    if (mcBot !== bot || result.ignored || !result.answer) {
-      return;
-    }
+    if (mcBot !== bot || result.ignored || !result.answer) return;
 
     const answer = String(result.answer)
       .replace(/```[\s\S]*?```/g, "")
@@ -456,11 +414,11 @@ async function processPlayerMessage(bot, username, message, source) {
 
     if (!answer) return;
 
-    console.log("PetSiseAI cevap hazırladı:", answer);
+    console.log("AI CEVABI:", answer);
 
     bot.chat(answer.slice(0, 240));
 
-    console.log("PetSiseAI cevabı sohbete gönderildi.");
+    console.log("Minecraft sohbetine cevap gönderildi.");
 
   } catch (error) {
     console.error("Minecraft AI cevap hatası:", error.message);
@@ -472,22 +430,15 @@ async function processPlayerMessage(bot, username, message, source) {
 }
 
 function startMinecraftBot() {
-  if (!MC_ENABLED) {
-    throw new Error("MINECRAFT_BOT_ENABLED true olmalı.");
-  }
-
-  if (!MC_PASSWORD) {
-    throw new Error("MINECRAFT_PASSWORD eksik.");
-  }
+  if (!MC_ENABLED) throw new Error("MINECRAFT_BOT_ENABLED true olmalı.");
+  if (!MC_PASSWORD) throw new Error("MINECRAFT_PASSWORD eksik.");
 
   if (mcBot || mcStarting) {
-    return {
-      success: true,
-      message: "Bot zaten çalışıyor veya bağlanıyor."
-    };
+    return { success: true, message: "Bot zaten çalışıyor veya bağlanıyor." };
   }
 
   mcStarting = true;
+  authSent = false;
 
   console.log("PetSiseAI Minecraft'a bağlanıyor...");
 
@@ -507,8 +458,6 @@ function startMinecraftBot() {
 
   mcBot = bot;
 
-  let firstSpawnHandled = false;
-
   bot.on("login", () => {
     console.log("Minecraft sunucusuna bağlantı kuruldu.");
     mcStarting = false;
@@ -517,31 +466,25 @@ function startMinecraftBot() {
   bot.on("spawn", () => {
     console.log("PetSiseAI dünyaya girdi.");
 
-    // Ölümden sonra tekrar spawn olursa AuthMe komutunu tekrarlama
-    if (firstSpawnHandled) {
-      console.log("Tekrar spawn: AuthMe girişi atlandı.");
-      return;
+    if (!authSent) {
+      authSent = true;
+
+      setTimeout(() => {
+        if (mcBot !== bot) return;
+
+        bot.chat(`/login ${MC_PASSWORD}`);
+        console.log("AuthMe giriş komutu gönderildi.");
+      }, 2500);
     }
-
-    firstSpawnHandled = true;
-
-    setTimeout(() => {
-      if (mcBot !== bot) return;
-
-      bot.chat(`/login ${MC_PASSWORD}`);
-      console.log("AuthMe giriş komutu gönderildi.");
-    }, 2500);
 
     setTimeout(() => {
       if (mcBot !== bot) return;
 
       checkRealPlayers();
 
-      if (mcBot === bot && !mcCheckInterval) {
+      if (!mcCheckInterval) {
         mcCheckInterval = setInterval(() => {
-          if (mcBot === bot) {
-            checkRealPlayers();
-          }
+          if (mcBot === bot) checkRealPlayers();
         }, 30000);
       }
     }, 8000);
@@ -555,34 +498,53 @@ function startMinecraftBot() {
     console.log("Oyuncu ayrıldı:", player.username);
 
     setTimeout(() => {
-      if (mcBot === bot) {
-        checkRealPlayers();
-      }
+      if (mcBot === bot) checkRealPlayers();
     }, 2000);
   });
 
-  // Normal Mineflayer sohbet olayı
-  bot.on("chat", async (username, message) => {
-    await processPlayerMessage(
-      bot,
-      username,
-      message,
-      "chat"
-    );
+  // 1. Normal sohbet
+  bot.on("chat", (username, message) => {
+    console.log("[HAM CHAT]", username, "=>", message);
+
+    processPlayerMessage(bot, username, message, "chat");
   });
 
-  // LPC dahil biçimlendirilmiş sohbet mesajları
-  bot.on("messagestr", async (message, position) => {
-    const parsed = extractLPCMessage(bot, message);
+  // 2. LPC dahil biçimlendirilmiş metin
+  bot.on("messagestr", (message, position, jsonMsg) => {
+    console.log("[HAM MESSAGESTR]", {
+      message: String(message),
+      position: String(position),
+      json: jsonMsg ? jsonMsg.toString() : null
+    });
 
-    if (!parsed) return;
+    const parsed = extractPlayerMessage(bot, message);
 
-    await processPlayerMessage(
-      bot,
-      parsed.username,
-      parsed.message,
-      "messagestr/LPC"
-    );
+    if (parsed) {
+      processPlayerMessage(
+        bot,
+        parsed.username,
+        parsed.message,
+        "messagestr"
+      );
+    }
+  });
+
+  // 3. Ham JSON mesaj olayı
+  bot.on("message", (jsonMsg, position, sender, verified) => {
+    let raw = "";
+
+    try {
+      raw = jsonMsg.toString();
+    } catch {
+      raw = String(jsonMsg);
+    }
+
+    console.log("[HAM MESSAGE]", {
+      position: String(position),
+      sender: sender ? String(sender) : null,
+      verified: verified,
+      text: raw
+    });
   });
 
   bot.on("kicked", reason => {
@@ -594,21 +556,17 @@ function startMinecraftBot() {
   });
 
   bot.on("end", reason => {
-    console.log(
-      "Minecraft bağlantısı kapandı:",
-      reason || "Bilinmiyor"
-    );
+    console.log("Minecraft bağlantısı kapandı:", reason || "Bilinmiyor");
 
     if (mcCheckInterval) {
       clearInterval(mcCheckInterval);
       mcCheckInterval = null;
     }
 
-    if (mcBot === bot) {
-      mcBot = null;
-    }
+    if (mcBot === bot) mcBot = null;
 
     mcStarting = false;
+    authSent = false;
   });
 
   return {
@@ -624,10 +582,7 @@ function startMinecraftBot() {
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization"
-  );
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Max-Age", "86400");
 
   if (req.method === "OPTIONS") {
@@ -657,9 +612,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (!authorized(req)) {
-    return send(res, 401, {
-      error: "Yetkisiz erişim."
-    });
+    return send(res, 401, { error: "Yetkisiz erişim." });
   }
 
   try {
@@ -672,14 +625,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && pathname === "/bot/start") {
-      const result = startMinecraftBot();
-      return send(res, 200, result);
+      return send(res, 200, startMinecraftBot());
     }
 
     if (req.method !== "POST") {
-      return send(res, 405, {
-        error: "Bu yöntem desteklenmiyor."
-      });
+      return send(res, 405, { error: "Bu yöntem desteklenmiyor." });
     }
 
     const body = await readBody(req);
@@ -694,18 +644,14 @@ const server = http.createServer(async (req, res) => {
     } else if (pathname === "/moderate") {
       result = await handleModeration(body);
     } else {
-      return send(res, 404, {
-        error: "Adres bulunamadı."
-      });
+      return send(res, 404, { error: "Adres bulunamadı." });
     }
 
     send(res, 200, result);
 
   } catch (error) {
     console.error(error);
-    send(res, 400, {
-      error: error.message
-    });
+    send(res, 400, { error: error.message });
   }
 });
 
@@ -718,10 +664,7 @@ server.listen(PORT, "0.0.0.0", () => {
     try {
       startMinecraftBot();
     } catch (error) {
-      console.error(
-        "Minecraft başlatma hatası:",
-        error.message
-      );
+      console.error("Minecraft başlatma hatası:", error.message);
     }
   } else {
     console.log("Minecraft botu devre dışı.");
