@@ -1,7 +1,7 @@
 
 {
   "name": "petsise12-ai",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "PetSiseAI Minecraft yapay zeka ve madencilik botu",
   "main": "bot.js",
   "scripts": {
@@ -13,6 +13,6 @@
   "dependencies": {
     "mineflayer": "4.39.1",
     "mineflayer-pathfinder": "2.4.5",
-    "mineflayer-collectblock": "1.7.0"
+    "mineflayer-collectblock": "1.6.0"
   }
 }
