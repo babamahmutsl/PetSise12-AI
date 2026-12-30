@@ -1,4 +1,3 @@
-
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -21,6 +20,12 @@ const MC_USERNAME = process.env.MINECRAFT_USERNAME || "PetSiseAI";
 const MC_PASSWORD = process.env.MINECRAFT_PASSWORD;
 
 const AUTO_START = process.env.MINECRAFT_BOT_ENABLED === "true";
+
+// Botu yönetebilecek oyuncular. Örnek: OWNERS=Ali,Veli
+const OWNERS = (process.env.OWNERS || "")
+  .split(",")
+  .map(name => name.trim().toLowerCase())
+  .filter(Boolean);
 
 const MEMORY_FILE = path.join(__dirname, "memory.json");
 const BASE_FILE = path.join(__dirname, "base.json");
@@ -85,8 +90,7 @@ function remember(type, detail, success = true) {
     date: new Date().toISOString()
   });
 
-  memory.experiences =
-    memory.experiences.slice(-EXPERIENCE_LIMIT);
+  memory.experiences = memory.experiences.slice(-EXPERIENCE_LIMIT);
 
   saveMemory();
 }
@@ -101,8 +105,7 @@ function profile(username) {
     lastSeen: null
   };
 
-  memory.playerProfiles[key].lastSeen =
-    new Date().toISOString();
+  memory.playerProfiles[key].lastSeen = new Date().toISOString();
 
   return memory.playerProfiles[key];
 }
@@ -135,9 +138,7 @@ async function askAI(messages, jsonMode = false) {
   const result = await response.json();
 
   if (!response.ok) {
-    throw new Error(
-      result.error?.message || "Groq bağlantı hatası."
-    );
+    throw new Error(result.error?.message || "Groq bağlantı hatası.");
   }
 
   return result.choices?.[0]?.message?.content || "";
@@ -146,9 +147,7 @@ async function askAI(messages, jsonMode = false) {
 function knowledge() {
   return [
     ...memory.learnedRules.slice(-30),
-    ...memory.experiences.slice(-15).map(
-      x => `${x.type}: ${x.detail}`
-    )
+    ...memory.experiences.slice(-15).map(x => `${x.type}: ${x.detail}`)
   ].join("\n");
 }
 
@@ -208,47 +207,19 @@ const HOSTILES = [
 
 // Asla kazılmayacak bloklar.
 const FORBIDDEN_BLOCKS = new Set([
-  "air",
-  "cave_air",
-  "void_air",
-  "bedrock",
-  "barrier",
-  "end_portal",
-  "end_portal_frame",
-  "nether_portal",
-  "water",
-  "lava",
-  "fire",
-  "soul_fire",
-  "command_block",
-  "chain_command_block",
-  "repeating_command_block",
-  "structure_block",
-  "jigsaw",
-  "moving_piston",
-  "piston_head"
+  "air", "cave_air", "void_air", "bedrock", "barrier",
+  "end_portal", "end_portal_frame", "nether_portal",
+  "water", "lava", "fire", "soul_fire",
+  "command_block", "chain_command_block", "repeating_command_block",
+  "structure_block", "jigsaw", "moving_piston", "piston_head"
 ]);
 
 // Sandık ve benzeri blokları koru.
 const PROTECTED_BLOCK_WORDS = [
-  "chest",
-  "barrel",
-  "shulker_box",
-  "furnace",
-  "smoker",
-  "blast_furnace",
-  "hopper",
-  "dispenser",
-  "dropper",
-  "spawner",
-  "sign",
-  "banner",
-  "bed",
-  "door",
-  "trapdoor",
-  "lectern",
-  "beacon",
-  "command_block"
+  "chest", "barrel", "shulker_box", "furnace", "smoker",
+  "blast_furnace", "hopper", "dispenser", "dropper", "spawner",
+  "sign", "banner", "bed", "door", "trapdoor",
+  "lectern", "beacon", "command_block"
 ];
 
 // ================= GENEL FONKSİYONLAR =================
@@ -263,7 +234,13 @@ function say(message) {
   chatTime = now;
 
   try {
-    bot.chat(String(message).slice(0, MAX_CHAT_LENGTH));
+    // Satır sonlarını temizle, "/" ile başlayan komutları engelle.
+    const text = String(message)
+      .replace(/\s+/g, " ")
+      .replace(/^[\s/]+/, "")
+      .slice(0, MAX_CHAT_LENGTH);
+
+    if (text) bot.chat(text);
   } catch {}
 }
 
@@ -271,13 +248,12 @@ function realPlayerCount() {
   if (!bot) return 0;
 
   return Object.keys(bot.players || {}).filter(
-    name =>
-      name.toLowerCase() !== MC_USERNAME.toLowerCase()
+    name => name.toLowerCase() !== MC_USERNAME.toLowerCase()
   ).length;
 }
 
 function inventoryText() {
-  if (!bot) return "Bağlı değil";
+  if (!bot?.inventory) return "Bağlı değil";
 
   return bot.inventory.items()
     .map(item => `${item.name} x${item.count}`)
@@ -289,7 +265,7 @@ function stopMining(reason = "Durduruldu") {
   generation++;
 
   try {
-    bot?.pathfinder.stop();
+    bot?.pathfinder.setGoal(null);
     bot?.clearControlStates();
   } catch {}
 
@@ -311,9 +287,7 @@ function scheduleReconnect() {
 
   const delay = reconnectDelay;
 
-  console.log(
-    `${Math.round(delay / 1000)} saniye sonra yeniden bağlanılacak.`
-  );
+  console.log(`${Math.round(delay / 1000)} saniye sonra yeniden bağlanılacak.`);
 
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -341,6 +315,7 @@ function stopBot(reason = "Normal çıkış") {
 
   bot = null;
   starting = false;
+  miningBusy = false;
 
   if (oldBot) {
     try {
@@ -349,6 +324,34 @@ function stopBot(reason = "Normal çıkış") {
   }
 
   console.log("PetSiseAI ayrıldı:", reason);
+}
+
+// ================= BLOK KORUMA =================
+
+function isNearOwnBase(position) {
+  if (!base.location || !position) return false;
+
+  const dx = position.x - base.location.x;
+  const dy = position.y - base.location.y;
+  const dz = position.z - base.location.z;
+
+  // Üs çevresinde 8 blokluk koruma alanı.
+  return Math.abs(dx) <= 8 && Math.abs(dy) <= 6 && Math.abs(dz) <= 8;
+}
+
+function isProtectedName(name) {
+  return (
+    FORBIDDEN_BLOCKS.has(name) ||
+    PROTECTED_BLOCK_WORDS.some(word => name.includes(word))
+  );
+}
+
+function canMineBlock(block) {
+  if (!bot || !block?.position) return false;
+  if (isProtectedName(block.name)) return false;
+  if (isNearOwnBase(block.position)) return false;
+
+  return block.boundingBox === "block" && block.diggable;
 }
 
 // ================= HAREKET =================
@@ -362,62 +365,22 @@ function configureMovements() {
   movements.canDig = true;
   movements.dontMineUnderFallingBlock = true;
 
+  // Yol bulurken korunan bloklar ve üs kırılmasın.
+  for (const block of Object.values(bot.registry.blocksByName)) {
+    if (isProtectedName(block.name)) {
+      movements.blocksCantBreak.add(block.id);
+    }
+  }
+
+  movements.exclusionAreasBreak.push(
+    block => (isNearOwnBase(block.position) ? 100 : 0)
+  );
+
   bot.pathfinder.setMovements(movements);
 
   if (bot.collectBlock) {
     bot.collectBlock.movements = movements;
   }
-}
-
-// ================= BLOK KORUMA =================
-
-function isNearOwnBase(position) {
-  if (!base.location) return false;
-
-  const dx = position.x - base.location.x;
-  const dy = position.y - base.location.y;
-  const dz = position.z - base.location.z;
-
-  // Üs çevresinde 8 blokluk koruma alanı.
-  return (
-    Math.abs(dx) <= 8 &&
-    Math.abs(dy) <= 6 &&
-    Math.abs(dz) <= 8
-  );
-}
-
-function isProtectedBlock(block) {
-  if (!block) return true;
-
-  if (FORBIDDEN_BLOCKS.has(block.name)) return true;
-
-  if (
-    PROTECTED_BLOCK_WORDS.some(word =>
-      block.name.includes(word)
-    )
-  ) return true;
-
-  if (isNearOwnBase(block.position)) return true;
-
-  return false;
-}
-
-function canMineBlock(block) {
-  if (!bot || !block) return false;
-
-  if (isProtectedBlock(block)) return false;
-
-  if (block.boundingBox !== "block") return false;
-
-  if (typeof bot.canDigBlock === "function") {
-    try {
-      if (!bot.canDigBlock(block)) return false;
-    } catch {
-      return false;
-    }
-  }
-
-  return true;
 }
 
 // ================= TÜM BLOKLARI BUL =================
@@ -426,21 +389,18 @@ function findNearestBlock() {
   if (!bot?.entity) return null;
 
   const positions = bot.findBlocks({
-    matching: block => canMineBlock(block),
+    // İlk eleme konumsuz yapılır.
+    matching: block =>
+      block.boundingBox === "block" &&
+      block.diggable &&
+      !isProtectedName(block.name),
+    // İkinci eleme konum bilgisiyle yapılır.
+    useExtraInfo: block => canMineBlock(block),
     maxDistance: 16,
     count: 40
   });
 
-  const blocks = positions
-    .map(position => bot.blockAt(position))
-    .filter(block => canMineBlock(block));
-
-  blocks.sort((a, b) =>
-    bot.entity.position.distanceTo(a.position) -
-    bot.entity.position.distanceTo(b.position)
-  );
-
-  return blocks[0] || null;
+  return positions.length ? bot.blockAt(positions[0]) : null;
 }
 
 // ================= BLOK KIRMA =================
@@ -465,16 +425,10 @@ async function mineNearestBlock(currentGeneration) {
     console.log("Kazılacak blok:", block.name);
 
     // Önce doğru aleti seçmeye çalış.
-    if (
-      activeBot.pathfinder &&
-      typeof activeBot.pathfinder.bestHarvestTool === "function"
-    ) {
-      const tool =
-        activeBot.pathfinder.bestHarvestTool(block);
+    const tool = activeBot.pathfinder?.bestHarvestTool?.(block);
 
-      if (tool) {
-        await activeBot.equip(tool, "hand");
-      }
+    if (tool) {
+      await activeBot.equip(tool, "hand");
     }
 
     if (
@@ -490,10 +444,7 @@ async function mineNearestBlock(currentGeneration) {
       await activeBot.dig(block, true);
     }
 
-    if (
-      bot !== activeBot ||
-      currentGeneration !== generation
-    ) return;
+    if (bot !== activeBot || currentGeneration !== generation) return;
 
     remember(
       "madencilik",
@@ -502,18 +453,10 @@ async function mineNearestBlock(currentGeneration) {
     );
 
     console.log("Blok işlemi tamamlandı:", block.name);
-
   } catch (error) {
-    console.error(
-      "Blok kırma/toplama hatası:",
-      error.message
-    );
+    console.error("Blok kırma/toplama hatası:", error.message);
 
-    remember(
-      "madencilik",
-      `${block.name}: ${error.message}`,
-      false
-    );
+    remember("madencilik", `${block.name}: ${error.message}`, false);
   }
 }
 
@@ -525,9 +468,7 @@ function nearestHostile() {
   return Object.values(bot.entities || {})
     .filter(entity =>
       entity.position &&
-      HOSTILES.some(name =>
-        String(entity.name || "").includes(name)
-      ) &&
+      HOSTILES.some(name => String(entity.name || "").includes(name)) &&
       bot.entity.position.distanceTo(entity.position) < 8
     )
     .sort((a, b) =>
@@ -544,13 +485,10 @@ async function escapeHostile(mob) {
   const dx = position.x - mob.position.x;
   const dz = position.z - mob.position.z;
 
-  const distance = Math.max(
-    1,
-    Math.sqrt(dx * dx + dz * dz)
-  );
+  const distance = Math.max(1, Math.sqrt(dx * dx + dz * dz));
 
-  const x = Math.floor(position.x + dx / distance * 10);
-  const z = Math.floor(position.z + dz / distance * 10);
+  const x = Math.floor(position.x + (dx / distance) * 10);
+  const z = Math.floor(position.z + (dz / distance) * 10);
 
   try {
     await bot.pathfinder.goto(new goals.GoalXZ(x, z));
@@ -593,34 +531,21 @@ function safeBaseArea(position) {
   const y = Math.floor(position.y);
   const z = Math.floor(position.z);
 
+  const danger = [
+    "lava", "water", "fire", "cactus", "magma_block", "powder_snow"
+  ];
+
   for (let dx = -2; dx <= 2; dx++) {
     for (let dz = -2; dz <= 2; dz++) {
-      const floor = bot.blockAt(
-        new Vec3(x + dx, y - 1, z + dz)
-      );
-
-      const feet = bot.blockAt(
-        new Vec3(x + dx, y, z + dz)
-      );
-
-      const head = bot.blockAt(
-        new Vec3(x + dx, y + 1, z + dz)
-      );
+      const floor = bot.blockAt(new Vec3(x + dx, y - 1, z + dz));
+      const feet = bot.blockAt(new Vec3(x + dx, y, z + dz));
+      const head = bot.blockAt(new Vec3(x + dx, y + 1, z + dz));
 
       if (!floor || !feet || !head) return false;
 
       if (floor.boundingBox !== "block") return false;
       if (feet.boundingBox !== "empty") return false;
       if (head.boundingBox !== "empty") return false;
-
-      const danger = [
-        "lava",
-        "water",
-        "fire",
-        "cactus",
-        "magma_block",
-        "powder_snow"
-      ];
 
       if (
         danger.includes(floor.name) ||
@@ -656,9 +581,7 @@ function findBaseSite() {
 
   if (!candidates.length) return null;
 
-  candidates.sort((a, b) =>
-    origin.distanceTo(a) - origin.distanceTo(b)
-  );
+  candidates.sort((a, b) => origin.distanceTo(a) - origin.distanceTo(b));
 
   return candidates[0];
 }
@@ -673,20 +596,12 @@ async function searchBaseSite() {
     return;
   }
 
-  base.location = {
-    x: site.x,
-    y: site.y,
-    z: site.z
-  };
-
+  base.location = { x: site.x, y: site.y, z: site.z };
   base.stage = "site_found";
 
   saveBase();
 
-  remember(
-    "üs",
-    `Güvenli alan bulundu: ${site.x}, ${site.y}, ${site.z}`
-  );
+  remember("üs", `Güvenli alan bulundu: ${site.x}, ${site.y}, ${site.z}`);
 
   console.log("Üs alanı kaydedildi:", base.location);
 }
@@ -704,23 +619,21 @@ async function autonomousStep(currentGeneration) {
     return;
   }
 
+  // Can düşükken bile yemek yemeyi dene.
+  await eatFood();
+
+  if (!bot || !miningActive) return;
+
   if (bot.health <= 8) {
     console.log("Can düşük. Güvenli kalınıyor.");
     return;
   }
 
-  await eatFood();
-
-  if (!bot || !miningActive) return;
-
   if (followTarget) {
     const player = bot.players[followTarget]?.entity;
 
     if (player) {
-      bot.pathfinder.setGoal(
-        new goals.GoalFollow(player, 2),
-        true
-      );
+      bot.pathfinder.setGoal(new goals.GoalFollow(player, 2), true);
     }
 
     return;
@@ -736,8 +649,13 @@ async function autonomousStep(currentGeneration) {
 }
 
 async function miningLoop(currentGeneration) {
-  if (!bot || !miningActive || miningBusy) return;
-  if (currentGeneration !== generation) return;
+  if (!bot || !miningActive || currentGeneration !== generation) return;
+
+  // Önceki işlem bitmediyse döngüyü öldürme, biraz sonra tekrar dene.
+  if (miningBusy) {
+    setTimeout(() => miningLoop(currentGeneration), 1000);
+    return;
+  }
 
   miningBusy = true;
 
@@ -748,24 +666,13 @@ async function miningLoop(currentGeneration) {
   } catch (error) {
     console.error("Otonom sistem hatası:", error.message);
 
-    remember(
-      "otonom sistem",
-      error.message,
-      false
-    );
+    remember("otonom sistem", error.message, false);
   }
 
   miningBusy = false;
 
-  if (
-    bot &&
-    miningActive &&
-    currentGeneration === generation
-  ) {
-    setTimeout(
-      () => miningLoop(currentGeneration),
-      3000
-    );
+  if (bot && miningActive && currentGeneration === generation) {
+    setTimeout(() => miningLoop(currentGeneration), 3000);
   }
 }
 
@@ -795,7 +702,7 @@ Minecraft oyuncu isteklerini JSON olarak sınıflandır.
 
 mine: Sürekli blok kaz.
 explore: Keşfet.
-follow: Oyuncuyu takip et.
+follow: Oyuncuyu takip et. target oyuncu adıdır.
 stop: Dur.
 resume: Devam et.
 status: Durum bildir.
@@ -813,14 +720,8 @@ Sadece JSON döndür.
   const parsed = JSON.parse(result);
 
   const allowed = [
-    "chat",
-    "mine",
-    "explore",
-    "follow",
-    "stop",
-    "resume",
-    "status",
-    "base"
+    "chat", "mine", "explore", "follow",
+    "stop", "resume", "status", "base"
   ];
 
   if (!allowed.includes(parsed.action)) {
@@ -833,10 +734,7 @@ Sadece JSON döndür.
 async function handlePlayerMessage(username, message) {
   if (!bot || !message) return;
 
-  if (
-    username.toLowerCase() ===
-    MC_USERNAME.toLowerCase()
-  ) return;
+  if (username.toLowerCase() === MC_USERNAME.toLowerCase()) return;
 
   const clean = String(message)
     .replace(/§[0-9a-fk-or]/gi, "")
@@ -845,11 +743,7 @@ async function handlePlayerMessage(username, message) {
   if (!clean.toLowerCase().includes("petsiseai")) return;
 
   const now = Date.now();
-
-  const key =
-    username.toLowerCase() +
-    ":" +
-    clean.toLowerCase();
+  const key = username.toLowerCase() + ":" + clean.toLowerCase();
 
   if (now - (recentMessages.get(key) || 0) < 10000) return;
   if (now - (playerCooldown.get(username) || 0) < 2500) return;
@@ -866,6 +760,17 @@ async function handlePlayerMessage(username, message) {
   try {
     const intent = await playerIntent(username, clean);
 
+    // Cevap beklenirken bot çıkmış olabilir.
+    if (!bot) return;
+
+    if (
+      !["chat", "status"].includes(intent.action) &&
+      !OWNERS.includes(username.toLowerCase())
+    ) {
+      say("Bunu sadece kurucular isteyebilir.");
+      return;
+    }
+
     const player = profile(username);
     player.requests++;
 
@@ -876,6 +781,7 @@ async function handlePlayerMessage(username, message) {
         autonomous = true;
         followTarget = null;
         currentGoal = "mine";
+        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Sürekli blok kazmaya başlıyorum! ⛏️";
         break;
@@ -884,29 +790,39 @@ async function handlePlayerMessage(username, message) {
         autonomous = true;
         followTarget = null;
         currentGoal = "explore";
+        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Keşfe başlıyorum!";
         break;
 
-      case "follow":
-        if (!intent.target) {
+      case "follow": {
+        const wanted = String(intent.target || "").toLowerCase();
+        const target =
+          ["ben", "beni"].includes(wanted)
+            ? username
+            : Object.keys(bot.players).find(
+                name => name.toLowerCase() === wanted
+              );
+
+        if (!target) {
           answer = "Kimi takip etmemi istiyorsun?";
           break;
         }
 
-        followTarget = intent.target;
+        followTarget = target;
         autonomous = true;
         startLife();
 
-        answer = `${intent.target} oyuncusunu takip edeceğim.`;
+        answer = `${target} oyuncusunu takip edeceğim.`;
         break;
+      }
 
       case "base":
         autonomous = true;
         followTarget = null;
         currentGoal = "base";
+        bot.pathfinder.setGoal(null);
         startLife();
-
         answer = "Üs alanımı arıyorum!";
         break;
 
@@ -914,7 +830,6 @@ async function handlePlayerMessage(username, message) {
         stopMining("Oyuncu isteği");
         autonomous = false;
         followTarget = null;
-
         answer = "Tamam, durdum.";
         break;
 
@@ -922,8 +837,8 @@ async function handlePlayerMessage(username, message) {
         autonomous = true;
         followTarget = null;
         currentGoal = "mine";
+        bot.pathfinder.setGoal(null);
         startLife();
-
         answer = "Yaşamıma ve madenciliğe devam ediyorum!";
         break;
 
@@ -937,21 +852,14 @@ async function handlePlayerMessage(username, message) {
 
       default:
         answer = await askAI([
-          {
-            role: "system",
-            content: systemPrompt()
-          },
-          {
-            role: "user",
-            content: `${username}: ${clean}`
-          }
+          { role: "system", content: systemPrompt() },
+          { role: "user", content: `${username}: ${clean}` }
         ]);
     }
 
     if (answer) say(answer);
 
     saveMemory();
-
   } catch (error) {
     console.error("Oyuncu mesajı hatası:", error.message);
     say("Biraz zorlandım. Tekrar dener misin?");
@@ -1001,6 +909,8 @@ function startMinecraftBot() {
   newBot.loadPlugin(pathfinder);
   newBot.loadPlugin(collectBlock);
 
+  let died = false;
+
   newBot.on("login", () => {
     starting = false;
     reconnectDelay = 15000;
@@ -1012,6 +922,11 @@ function startMinecraftBot() {
     if (bot !== newBot) return;
 
     configureMovements();
+
+    if (died) {
+      died = false;
+      if (autonomous) startLife();
+    }
 
     if (!authenticated) {
       authenticated = true;
@@ -1034,9 +949,7 @@ function startMinecraftBot() {
               startLife();
             }
           }, 10000);
-
         }, 5000);
-
       }, 2500);
     }
   });
@@ -1046,13 +959,10 @@ function startMinecraftBot() {
   });
 
   newBot.on("death", () => {
+    died = true;
     stopMining("Öldü");
 
-    remember(
-      "hayatta kalma",
-      "PetSiseAI öldü.",
-      false
-    );
+    remember("hayatta kalma", "PetSiseAI öldü.", false);
   });
 
   newBot.on("playerJoined", player => {
@@ -1073,12 +983,12 @@ function startMinecraftBot() {
   newBot.on("end", reason => {
     console.log("Minecraft bağlantısı kapandı:", reason);
 
+    // Eski bir botun kapanışı yeni botu etkilemesin.
+    if (bot !== newBot) return;
+
     stopMining("Bağlantı kapandı");
 
-    if (bot === newBot) {
-      bot = null;
-    }
-
+    bot = null;
     starting = false;
     authenticated = false;
     rtpDone = false;
@@ -1112,10 +1022,7 @@ function authorized(req) {
   const a = Buffer.from(value);
   const b = Buffer.from(expected);
 
-  return (
-    a.length === b.length &&
-    crypto.timingSafeEqual(a, b)
-  );
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function readBody(req) {
@@ -1144,35 +1051,23 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const pathname = new URL(
-    req.url,
-    `http://${req.headers.host || "localhost"}`
-  ).pathname;
+  const pathname = new URL(req.url, "http://localhost").pathname;
 
+  // Herkese açık olduğu için üs koordinatları burada paylaşılmaz.
   if (req.method === "GET" && pathname === "/health") {
     return send(res, 200, {
       online: true,
       minecraft: !!bot,
-      starting,
-      autoStart: AUTO_START,
-      mining: miningActive,
-      goal: currentGoal,
-      players: realPlayerCount(),
-      base
+      starting
     });
   }
 
   if (!authorized(req)) {
-    return send(res, 401, {
-      error: "Yetkisiz erişim."
-    });
+    return send(res, 401, { error: "Yetkisiz erişim." });
   }
 
   try {
-    if (
-      req.method === "GET" &&
-      pathname === "/bot/status"
-    ) {
+    if (req.method === "GET" && pathname === "/bot/status") {
       return send(res, 200, {
         connected: !!bot,
         starting,
@@ -1187,10 +1082,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (
-      req.method === "GET" &&
-      pathname === "/memory"
-    ) {
+    if (req.method === "GET" && pathname === "/memory") {
       return send(res, 200, memory);
     }
 
@@ -1199,40 +1091,27 @@ const server = http.createServer(async (req, res) => {
 
       if (pathname === "/bot/start") {
         manuallyStopped = false;
-
-        return send(
-          res,
-          200,
-          startMinecraftBot()
-        );
+        return send(res, 200, startMinecraftBot());
       }
 
       if (pathname === "/bot/stop") {
         stopBot("Yönetici isteği");
-
-        return send(res, 200, {
-          success: true
-        });
+        return send(res, 200, { success: true });
       }
 
       if (pathname === "/learn") {
-        const text = String(body.text || "")
-          .trim()
-          .slice(0, 500);
+        const text = String(body.text || "").trim().slice(0, 500);
 
         if (!text) {
           throw new Error("Bilgi boş.");
         }
 
         memory.learnedRules.push(text);
-        memory.learnedRules =
-          memory.learnedRules.slice(-100);
+        memory.learnedRules = memory.learnedRules.slice(-100);
 
         remember("öğrenme", text);
 
-        return send(res, 200, {
-          success: true
-        });
+        return send(res, 200, { success: true });
       }
 
       if (pathname === "/chat") {
@@ -1240,32 +1119,19 @@ const server = http.createServer(async (req, res) => {
         const message = String(body.message || "");
 
         const answer = await askAI([
-          {
-            role: "system",
-            content: systemPrompt()
-          },
-          {
-            role: "user",
-            content: `${player}: ${message}`
-          }
+          { role: "system", content: systemPrompt() },
+          { role: "user", content: `${player}: ${message}` }
         ]);
 
-        return send(res, 200, {
-          answer
-        });
+        return send(res, 200, { answer });
       }
     }
 
-    return send(res, 404, {
-      error: "Adres bulunamadı."
-    });
-
+    return send(res, 404, { error: "Adres bulunamadı." });
   } catch (error) {
     console.error(error);
 
-    return send(res, 400, {
-      error: error.message
-    });
+    return send(res, 400, { error: error.message });
   }
 });
 
@@ -1275,24 +1141,20 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log("PetSiseAI ULTRA 200 hazır!");
   console.log("Groq modeli:", MODEL);
 
+  if (!OWNERS.length) {
+    console.log("OWNERS boş: kimse bota komut veremez.");
+  }
+
   if (AUTO_START) {
-    console.log(
-      "Render deploy: Minecraft bağlantısı başlatılıyor..."
-    );
+    console.log("Render deploy: Minecraft bağlantısı başlatılıyor...");
 
     try {
       startMinecraftBot();
     } catch (error) {
-      console.error(
-        "Otomatik bağlantı hatası:",
-        error.message
-      );
-
+      console.error("Otomatik bağlantı hatası:", error.message);
       scheduleReconnect();
     }
   } else {
-    console.log(
-      "MINECRAFT_BOT_ENABLED true değil; otomatik bağlantı kapalı."
-    );
+    console.log("MINECRAFT_BOT_ENABLED true değil; otomatik bağlantı kapalı.");
   }
 });
