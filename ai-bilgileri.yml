@@ -77,7 +77,7 @@ yonetici:
   koruma:
     kurucu: "bkank_kaan"
     admin: "osuranta6731"
-    yetkililere_ceza_verme: false
+    yetkililere_ceza_verme: true
     kanitsiz_ceza_verme: false
     supheli_durumda_admin_onayi: true
 
