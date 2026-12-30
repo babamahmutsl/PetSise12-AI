@@ -189,7 +189,7 @@ let chatTime = 0;
 let lastNoBlockWarning = 0;
 
 let followTarget = null;
-let currentGoal = "mine";
+let currentGoal = "survive";
 let autonomous = true;
 
 let reconnectTimer = null;
@@ -219,7 +219,7 @@ const PROTECTED_BLOCK_WORDS = [
   "chest", "barrel", "shulker_box", "furnace", "smoker",
   "blast_furnace", "hopper", "dispenser", "dropper", "spawner",
   "sign", "banner", "bed", "door", "trapdoor",
-  "lectern", "beacon", "command_block"
+  "lectern", "beacon", "command_block", "crafting_table"
 ];
 
 // ================= GENEL FONKSİYONLAR =================
@@ -606,6 +606,245 @@ async function searchBaseSite() {
   console.log("Üs alanı kaydedildi:", base.location);
 }
 
+// ================= HAYATTA KALMA BEYNİ =================
+
+const items = () => bot.inventory.items();
+const count = test => items().filter(i => test(i.name)).reduce((t, i) => t + i.count, 0);
+const has = name => items().some(i => i.name === name) ||
+  bot.inventory.slots.slice(5, 9).some(i => i?.name === name);
+const isLog = n => n.endsWith("_log");
+const isPlank = n => n.endsWith("_planks");
+const RAW_FOOD = ["beef", "porkchop", "chicken", "mutton"];
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+
+async function explore() {
+  const p = bot.entity.position;
+  const angle = Math.random() * Math.PI * 2;
+  await bot.pathfinder.goto(new goals.GoalNearXZ(
+    Math.floor(p.x + Math.cos(angle) * 32),
+    Math.floor(p.z + Math.sin(angle) * 32), 3
+  ));
+}
+
+async function gather(test) {
+  const position = bot.findBlocks({
+    matching: b => test(b.name),
+    useExtraInfo: b => canMineBlock(b),
+    maxDistance: 48,
+    count: 1
+  })[0];
+
+  if (!position) return explore();
+
+  const block = bot.blockAt(position);
+  const tool = bot.pathfinder.bestHarvestTool(block);
+  if (tool) await bot.equip(tool, "hand");
+  await bot.collectBlock.collect(block);
+}
+
+async function placeNearby(name) {
+  const item = items().find(i => i.name === name);
+  if (!item) return null;
+
+  const feet = bot.entity.position.floored();
+
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [0, 2]]) {
+    const ground = bot.blockAt(feet.offset(dx, -1, dz));
+    const space = bot.blockAt(feet.offset(dx, 0, dz));
+
+    if (ground?.boundingBox === "block" && space?.name === "air") {
+      await bot.equip(item, "hand");
+      await bot.placeBlock(ground, new Vec3(0, 1, 0));
+      return bot.blockAt(feet.offset(dx, 0, dz));
+    }
+  }
+
+  return null;
+}
+
+async function craft(name, times = 1) {
+  const item = bot.registry.itemsByName[name];
+  if (!item) return false;
+
+  let recipe = bot.recipesFor(item.id, null, 1, null)[0];
+  let table = null;
+
+  if (!recipe) {
+    table = bot.findBlock({ matching: b => b.name === "crafting_table", maxDistance: 32 });
+
+    if (!table) {
+      if (!has("crafting_table")) await craft("crafting_table");
+      table = await placeNearby("crafting_table");
+    }
+
+    if (!table) return false;
+
+    await bot.pathfinder.goto(new goals.GoalNear(table.position.x, table.position.y, table.position.z, 2));
+    recipe = bot.recipesFor(item.id, null, 1, table)[0];
+  }
+
+  if (!recipe) return false;
+
+  await bot.craft(recipe, times, table);
+  console.log("Üretildi:", name);
+  return true;
+}
+
+// Tahta ve çubuk stoğunu hazırlar. Malzeme yoksa false döner.
+async function ensureWood() {
+  if (count(isPlank) < 8) {
+    const log = items().find(i => isLog(i.name));
+    if (log) await craft(log.name.replace("_log", "_planks"), Math.min(log.count, 4));
+    else {
+      await gather(isLog);
+      return false;
+    }
+  }
+
+  if (count(n => n === "stick") < 4) await craft("stick");
+  return true;
+}
+
+async function smelt(inputName) {
+  let furnaceBlock = bot.findBlock({ matching: b => b.name === "furnace", maxDistance: 32 });
+
+  if (!furnaceBlock) {
+    if (!has("furnace")) {
+      if (count(n => n === "cobblestone") < 8) return gather(n => n === "stone");
+      await craft("furnace");
+    }
+    furnaceBlock = await placeNearby("furnace");
+  }
+
+  if (!furnaceBlock) return explore();
+
+  const p = furnaceBlock.position;
+  await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2));
+
+  const input = items().find(i => i.name === inputName);
+  const fuel = items().find(i => i.name === "coal" || i.name === "charcoal") ||
+    items().find(i => isPlank(i.name));
+  if (!input || !fuel) return gather(n => n.endsWith("coal_ore"));
+
+  const furnace = await bot.openFurnace(furnaceBlock);
+
+  try {
+    // Başkasının dolu fırınına dokunma.
+    if (furnace.inputItem() || furnace.outputItem()) return;
+
+    const amount = Math.min(input.count, 8);
+    await furnace.putFuel(fuel.type, null, Math.min(fuel.count, isPlank(fuel.name) ? 6 : 1));
+    await furnace.putInput(input.type, null, amount);
+    await sleepMs(amount * 10000 + 2000);
+    if (furnace.outputItem()) await furnace.takeOutput();
+  } finally {
+    furnace.close();
+  }
+}
+
+async function hunt() {
+  const animal = bot.nearestEntity(e =>
+    ["cow", "pig", "chicken", "sheep"].includes(e.name) &&
+    bot.entity.position.distanceTo(e.position) < 32
+  );
+  if (!animal) return false;
+
+  const mine = generation;
+  const weapon = items().find(i => i.name.endsWith("_sword"));
+  if (weapon) await bot.equip(weapon, "hand");
+
+  for (let i = 0; i < 20 && mine === generation && animal.isValid; i++) {
+    const p = animal.position;
+    await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2));
+    bot.attack(animal);
+    await sleepMs(700);
+  }
+
+  // Düşen eti topla.
+  const p = animal.position;
+  await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0));
+  return true;
+}
+
+async function fight(mob) {
+  const sword = items().find(i => i.name.endsWith("_sword"));
+
+  // Creeper'dan kaçılır; silah yoksa veya can azsa da kaçılır.
+  if (!sword || bot.health < 12 || mob.name === "creeper") {
+    return escapeHostile(mob);
+  }
+
+  const mine = generation;
+  await bot.equip(sword, "hand");
+
+  for (let i = 0; i < 15 && mine === generation && mob.isValid && bot.health >= 10; i++) {
+    if (bot.entity.position.distanceTo(mob.position) > 3) {
+      const p = mob.position;
+      await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2));
+    }
+    await bot.lookAt(mob.position.offset(0, 1, 0));
+    bot.attack(mob);
+    await sleepMs(700);
+  }
+}
+
+// Her adımda en öncelikli tek bir iş yapar.
+async function survivalStep() {
+  await wearArmor();
+
+  const bed = bot.findBlock({ matching: b => bot.isABed(b), maxDistance: 8 });
+  if (bed && bot.time.timeOfDay > 12600 && bot.time.timeOfDay < 23000) {
+    try {
+      await bot.sleep(bed);
+      return;
+    } catch {}
+  }
+
+  const rawFood = items().find(i => RAW_FOOD.includes(i.name));
+  if (rawFood && has("furnace") && rawFood.count >= 3) return smelt(rawFood.name);
+
+  const meals = count(n => n === "bread" || n.startsWith("cooked_") || RAW_FOOD.includes(n));
+  if (meals < 3 && await hunt()) return;
+
+  const goodPickaxe = ["stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].some(has);
+
+  // 1. Tahta kazma
+  if (!goodPickaxe && !has("wooden_pickaxe")) {
+    if (await ensureWood()) await craft("wooden_pickaxe");
+    return;
+  }
+
+  // 2. Taş aletler
+  if (!goodPickaxe || !items().some(i => i.name.endsWith("_sword"))) {
+    if (!await ensureWood()) return;
+    if (count(n => n === "cobblestone") < 11) return gather(n => n === "stone");
+    if (!goodPickaxe) await craft("stone_pickaxe");
+    else await craft("stone_sword");
+    return;
+  }
+
+  if (!await ensureWood()) return;
+
+  // 3. Demir ekipman
+  const plan = [
+    ["iron_pickaxe", 3], ["iron_sword", 2], ["iron_chestplate", 8],
+    ["iron_leggings", 7], ["iron_helmet", 5], ["iron_boots", 4]
+  ];
+  const next = plan.find(([name]) => !has(name) && !has(name.replace("iron_", "diamond_")));
+
+  if (next) {
+    const [name, need] = next;
+    if (count(n => n === "iron_ingot") >= need) return craft(name);
+    if (has("raw_iron")) return smelt("raw_iron");
+    return gather(n => n.endsWith("iron_ore"));
+  }
+
+  // 4. Elmas
+  if (!has("diamond_pickaxe") && count(n => n === "diamond") >= 3) return craft("diamond_pickaxe");
+  if (!has("diamond_sword") && count(n => n === "diamond") >= 2) return craft("diamond_sword");
+  return gather(n => n.endsWith("diamond_ore") || n.endsWith("iron_ore") || n.endsWith("coal_ore"));
+}
+
 // ================= OTONOM YAŞAM =================
 
 async function autonomousStep(currentGeneration) {
@@ -615,7 +854,7 @@ async function autonomousStep(currentGeneration) {
   const hostile = nearestHostile();
 
   if (hostile) {
-    await escapeHostile(hostile);
+    await fight(hostile);
     return;
   }
 
@@ -641,6 +880,11 @@ async function autonomousStep(currentGeneration) {
 
   if (currentGoal === "base" && !base.location) {
     await searchBaseSite();
+    return;
+  }
+
+  if (currentGoal === "survive") {
+    await survivalStep();
     return;
   }
 
@@ -750,6 +994,13 @@ async function hold(control, ms) {
 // [kalıp, sadece kurucu mu, işlem]
 const COMMANDS = [
   [/^(yardım|komutlar)$/, false, () => say("konum, saat, hava, oyuncular, mob, envanter, istatistik, zar, yazıtura, şaka, hesapla, noktalar, gel, git, dur...")],
+  [/^(hayatta kal|devam et|oyna)$/, true, () => {
+    pause();
+    autonomous = true;
+    currentGoal = "survive";
+    startLife();
+    say("Oyuna dönüyorum!");
+  }],
   [/^selam$/, false, u => say(`Selam ${u}!`)],
   [/^konum$/, true, () => say(`Konumum: ${xyz(bot.entity.position)}`)],
   [/^can$/, false, () => say(`Can: ${Math.round(bot.health)}/20, açlık: ${bot.food}/20`)],
@@ -1004,10 +1255,10 @@ async function handlePlayerMessage(username, message) {
       case "resume":
         autonomous = true;
         followTarget = null;
-        currentGoal = "mine";
+        currentGoal = "survive";
         bot.pathfinder.setGoal(null);
         startLife();
-        answer = "Yaşamıma ve madenciliğe devam ediyorum!";
+        answer = "Hayatta kalmaya devam ediyorum!";
         break;
 
       case "status":
@@ -1113,7 +1364,7 @@ function startMinecraftBot() {
           setTimeout(() => {
             if (bot === newBot) {
               autonomous = true;
-              currentGoal = "mine";
+              currentGoal = "survive";
               startLife();
             }
           }, 10000);
