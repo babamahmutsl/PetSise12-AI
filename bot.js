@@ -9,7 +9,7 @@ const { Vec3 } = require("vec3");
 
 // ================= AYARLAR =================
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 3000);g
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const ACCESS_TOKEN = process.env.PETSISE_TOKEN;
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
