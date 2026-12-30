@@ -9,7 +9,7 @@ const { Vec3 } = require("vec3");
 
 // ================= AYARLAR =================
 
-const PORT = Number(process.env.PORT || 3000);g
+const PORT = Number(process.env.PORT || 3000);
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const ACCESS_TOKEN = process.env.PETSISE_TOKEN;
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
@@ -32,6 +32,10 @@ const BASE_FILE = path.join(__dirname, "base.json");
 
 const MAX_CHAT_LENGTH = 240;
 const EXPERIENCE_LIMIT = 500;
+
+// Yeniden bağlanma ayarları.
+const MIN_RECONNECT_MS = 20000;
+const MAX_RECONNECT_MS = 60000;
 
 if (!GROQ_API_KEY || !ACCESS_TOKEN) {
   console.error("GROQ_API_KEY ve PETSISE_TOKEN gerekli!");
@@ -189,11 +193,14 @@ let chatTime = 0;
 let lastNoBlockWarning = 0;
 
 let followTarget = null;
+let followGoalTarget = null;
 let currentGoal = "survive";
 let autonomous = true;
 
 let reconnectTimer = null;
-let reconnectDelay = 15000;
+let reconnectDelay = MIN_RECONNECT_MS;
+let stableTimer = null;
+let kickedWaitMs = 0;
 let manuallyStopped = false;
 
 const playerCooldown = new Map();
@@ -222,10 +229,53 @@ const PROTECTED_BLOCK_WORDS = [
   "lectern", "beacon", "command_block", "crafting_table"
 ];
 
+// ================= GÜVENLİ SOKET İŞLEMLERİ =================
+
+// Soket kapalıysa yazma yapılmaz. Böylece EPIPE hatası oluşmaz.
+function socketAlive(target = bot) {
+  if (!target || target !== bot) return false;
+
+  const socket = target._client?.socket;
+
+  if (!socket) return false;
+  if (socket.destroyed || socket.writableEnded || !socket.writable) return false;
+
+  return true;
+}
+
+function safeChat(text, target = bot) {
+  if (!socketAlive(target)) return false;
+
+  try {
+    target.chat(text);
+    return true;
+  } catch (error) {
+    if (error.code !== "EPIPE") {
+      console.error("Sohbet hatası:", error.message);
+    }
+    return false;
+  }
+}
+
+function safeStopPathfinder(target = bot) {
+  try {
+    target?.pathfinder?.setGoal(null);
+  } catch {}
+
+  try {
+    target?.clearControlStates?.();
+  } catch {}
+}
+
+// Pathfinder hedefi değişince çıkan normal iptal hatası.
+function isCancelledGoalError(error) {
+  return String(error?.message || "").includes("goal was changed");
+}
+
 // ================= GENEL FONKSİYONLAR =================
 
 function say(message) {
-  if (!bot) return;
+  if (!socketAlive()) return;
 
   const now = Date.now();
 
@@ -233,15 +283,13 @@ function say(message) {
 
   chatTime = now;
 
-  try {
-    // Satır sonlarını temizle, "/" ile başlayan komutları engelle.
-    const text = String(message)
-      .replace(/\s+/g, " ")
-      .replace(/^[\s/]+/, "")
-      .slice(0, MAX_CHAT_LENGTH);
+  // Satır sonlarını temizle, "/" ile başlayan komutları engelle.
+  const text = String(message)
+    .replace(/\s+/g, " ")
+    .replace(/^[\s/]+/, "")
+    .slice(0, MAX_CHAT_LENGTH);
 
-    if (text) bot.chat(text);
-  } catch {}
+  if (text) safeChat(text);
 }
 
 function realPlayerCount() {
@@ -264,10 +312,7 @@ function stopMining(reason = "Durduruldu") {
   miningActive = false;
   generation++;
 
-  try {
-    bot?.pathfinder.setGoal(null);
-    bot?.clearControlStates();
-  } catch {}
+  safeStopPathfinder();
 
   console.log("Madencilik durdu:", reason);
 }
@@ -277,6 +322,11 @@ function clearReconnect() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+
+  if (stableTimer) {
+    clearTimeout(stableTimer);
+    stableTimer = null;
+  }
 }
 
 // ================= YENİDEN BAĞLANMA =================
@@ -285,7 +335,10 @@ function scheduleReconnect() {
   if (!AUTO_START || manuallyStopped || bot || starting) return;
   if (reconnectTimer) return;
 
-  const delay = reconnectDelay;
+  // Sunucunun istediği bekleme süresinden her zaman uzun bekle.
+  const delay = Math.max(reconnectDelay, kickedWaitMs + 5000, MIN_RECONNECT_MS);
+
+  kickedWaitMs = 0;
 
   console.log(`${Math.round(delay / 1000)} saniye sonra yeniden bağlanılacak.`);
 
@@ -302,7 +355,7 @@ function scheduleReconnect() {
     }
   }, delay);
 
-  reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+  reconnectDelay = Math.min(delay * 2, MAX_RECONNECT_MS);
 }
 
 function stopBot(reason = "Normal çıkış") {
@@ -316,6 +369,8 @@ function stopBot(reason = "Normal çıkış") {
   bot = null;
   starting = false;
   miningBusy = false;
+  followTarget = null;
+  followGoalTarget = null;
 
   if (oldBot) {
     try {
@@ -406,7 +461,7 @@ function findNearestBlock() {
 // ================= BLOK KIRMA =================
 
 async function mineNearestBlock(currentGeneration) {
-  if (!bot || !miningActive) return;
+  if (!socketAlive() || !miningActive) return;
 
   const block = findNearestBlock();
 
@@ -454,6 +509,8 @@ async function mineNearestBlock(currentGeneration) {
 
     console.log("Blok işlemi tamamlandı:", block.name);
   } catch (error) {
+    if (isCancelledGoalError(error)) return;
+
     console.error("Blok kırma/toplama hatası:", error.message);
 
     remember("madencilik", `${block.name}: ${error.message}`, false);
@@ -478,7 +535,7 @@ function nearestHostile() {
 }
 
 async function escapeHostile(mob) {
-  if (!mob || !bot?.entity) return;
+  if (!mob || !socketAlive() || !bot.entity) return;
 
   const position = bot.entity.position;
 
@@ -495,6 +552,7 @@ async function escapeHostile(mob) {
 
     remember("hayatta kalma", "Tehlikeden uzaklaşıldı.");
   } catch (error) {
+    if (isCancelledGoalError(error)) return;
     remember("hayatta kalma", error.message, false);
   }
 }
@@ -736,9 +794,14 @@ async function smelt(inputName) {
     await furnace.putFuel(fuel.type, null, Math.min(fuel.count, isPlank(fuel.name) ? 6 : 1));
     await furnace.putInput(input.type, null, amount);
     await sleepMs(amount * 10000 + 2000);
-    if (furnace.outputItem()) await furnace.takeOutput();
+    if (!bot || !furnace.outputItem()) return;
+    await furnace.takeOutput();
+  } catch (error) {
+    if (!isCancelledGoalError(error)) throw error;
   } finally {
-    furnace.close();
+    try {
+      furnace.close();
+    } catch {}
   }
 }
 
@@ -754,6 +817,7 @@ async function hunt() {
   if (weapon) await bot.equip(weapon, "hand");
 
   for (let i = 0; i < 20 && mine === generation && animal.isValid; i++) {
+    if (!socketAlive()) return true;
     const p = animal.position;
     await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2));
     bot.attack(animal);
@@ -761,6 +825,7 @@ async function hunt() {
   }
 
   // Düşen eti topla.
+  if (mine !== generation || !socketAlive()) return true;
   const p = animal.position;
   await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0));
   return true;
@@ -778,10 +843,12 @@ async function fight(mob) {
   await bot.equip(sword, "hand");
 
   for (let i = 0; i < 15 && mine === generation && mob.isValid && bot.health >= 10; i++) {
+    if (!socketAlive()) return;
     if (bot.entity.position.distanceTo(mob.position) > 3) {
       const p = mob.position;
       await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2));
     }
+    if (!socketAlive() || mine !== generation) return;
     await bot.lookAt(mob.position.offset(0, 1, 0));
     bot.attack(mob);
     await sleepMs(700);
@@ -848,7 +915,7 @@ async function survivalStep() {
 // ================= OTONOM YAŞAM =================
 
 async function autonomousStep(currentGeneration) {
-  if (!bot || !miningActive) return;
+  if (!socketAlive() || !miningActive) return;
   if (currentGeneration !== generation) return;
 
   const hostile = nearestHostile();
@@ -861,7 +928,7 @@ async function autonomousStep(currentGeneration) {
   // Can düşükken bile yemek yemeyi dene.
   await eatFood();
 
-  if (!bot || !miningActive) return;
+  if (!socketAlive() || !miningActive) return;
 
   if (bot.health <= 8) {
     console.log("Can düşük. Güvenli kalınıyor.");
@@ -871,12 +938,17 @@ async function autonomousStep(currentGeneration) {
   if (followTarget) {
     const player = bot.players[followTarget]?.entity;
 
-    if (player) {
+    // Hedefi her adımda tekrar kurma. Sadece takip oyuncusu değişince kur.
+    if (player && followGoalTarget !== followTarget) {
+      followGoalTarget = followTarget;
+      safeStopPathfinder();
       bot.pathfinder.setGoal(new goals.GoalFollow(player, 2), true);
     }
 
     return;
   }
+
+  followGoalTarget = null;
 
   if (currentGoal === "base" && !base.location) {
     await searchBaseSite();
@@ -893,7 +965,7 @@ async function autonomousStep(currentGeneration) {
 }
 
 async function miningLoop(currentGeneration) {
-  if (!bot || !miningActive || currentGeneration !== generation) return;
+  if (!socketAlive() || !miningActive || currentGeneration !== generation) return;
 
   // Önceki işlem bitmediyse döngüyü öldürme, biraz sonra tekrar dene.
   if (miningBusy) {
@@ -908,22 +980,28 @@ async function miningLoop(currentGeneration) {
       await autonomousStep(currentGeneration);
     }
   } catch (error) {
-    console.error("Otonom sistem hatası:", error.message);
+    // Hedef değişince pathfinder iptal hatası verir. Bu hata normaldir.
+    if (!isCancelledGoalError(error)) {
+      console.error("Otonom sistem hatası:", error.message);
 
-    remember("otonom sistem", error.message, false);
+      remember("otonom sistem", error.message, false);
+    }
   }
 
-  miningBusy = false;
+  if (currentGeneration === generation) {
+    miningBusy = false;
+  }
 
-  if (bot && miningActive && currentGeneration === generation) {
+  if (socketAlive() && miningActive && currentGeneration === generation) {
     setTimeout(() => miningLoop(currentGeneration), 3000);
   }
 }
 
 function startLife() {
-  if (!bot || miningActive || !bot.entity) return;
+  if (!socketAlive() || miningActive || !bot.entity) return;
 
   miningActive = true;
+  miningBusy = false;
 
   const currentGeneration = ++generation;
 
@@ -945,6 +1023,7 @@ function pause() {
   stopMining("Komut");
   autonomous = false;
   followTarget = null;
+  followGoalTarget = null;
 }
 
 async function goTo(x, y, z, range = 1) {
@@ -986,9 +1065,18 @@ async function equipByName(word) {
 }
 
 async function hold(control, ms) {
-  bot.setControlState(control, true);
+  if (!socketAlive()) return;
+
+  const activeBot = bot;
+
+  activeBot.setControlState(control, true);
   await new Promise(r => setTimeout(r, ms));
-  bot?.setControlState(control, false);
+
+  try {
+    if (bot === activeBot && socketAlive(activeBot)) {
+      activeBot.setControlState(control, false);
+    }
+  } catch {}
 }
 
 // [kalıp, sadece kurucu mu, işlem]
@@ -1040,7 +1128,7 @@ const COMMANDS = [
   [/^bekle$/, true, () => { pause(); say("Bekliyorum."); }],
   [/^zıpla$/, true, () => hold("jump", 500)],
   [/^eğil$/, true, () => hold("sneak", 2000)],
-  [/^dans$/, true, async () => { for (let i = 0; i < 6 && bot; i++) { await hold("sneak", 200); await hold("jump", 300); } }],
+  [/^dans$/, true, async () => { for (let i = 0; i < 6 && socketAlive(); i++) { await hold("sneak", 200); await hold("jump", 300); } }],
   [/^bak$/, true, u => bot.lookAt(playerEntity(u).position.offset(0, 1.6, 0))],
   [/^uyu$/, true, async () => {
     const bed = bot.findBlock({ matching: b => bot.isABed(b), maxDistance: 4 });
@@ -1064,7 +1152,7 @@ const COMMANDS = [
     const mine = generation;
     const sword = bot.inventory.items().find(i => i.name.endsWith("_sword"));
     if (sword) await bot.equip(sword, "hand");
-    for (let i = 0; i < 20 && bot && mine === generation && mob.isValid; i++) {
+    for (let i = 0; i < 20 && socketAlive() && mine === generation && mob.isValid; i++) {
       if (bot.entity.position.distanceTo(mob.position) < 3.5) {
         await bot.lookAt(mob.position.offset(0, 1, 0));
         bot.attack(mob);
@@ -1092,9 +1180,11 @@ async function runCommand(username, clean) {
     stats.commands++;
 
     try {
-      if (!bot.entity) throw new Error("Henüz hazır değilim.");
+      if (!bot?.entity) throw new Error("Henüz hazır değilim.");
       await action(username, match);
     } catch (error) {
+      if (isCancelledGoalError(error)) return true;
+
       console.error("Komut hatası:", error.message);
       say("Bunu yapamadım.");
     }
@@ -1197,19 +1287,17 @@ async function handlePlayerMessage(username, message) {
 
     switch (intent.action) {
       case "mine":
+        pause();
         autonomous = true;
-        followTarget = null;
         currentGoal = "mine";
-        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Sürekli blok kazmaya başlıyorum! ⛏️";
         break;
 
       case "explore":
+        pause();
         autonomous = true;
-        followTarget = null;
         currentGoal = "explore";
-        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Keşfe başlıyorum!";
         break;
@@ -1228,6 +1316,7 @@ async function handlePlayerMessage(username, message) {
           break;
         }
 
+        pause();
         followTarget = target;
         autonomous = true;
         startLife();
@@ -1237,10 +1326,9 @@ async function handlePlayerMessage(username, message) {
       }
 
       case "base":
+        pause();
         autonomous = true;
-        followTarget = null;
         currentGoal = "base";
-        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Üs alanımı arıyorum!";
         break;
@@ -1249,14 +1337,14 @@ async function handlePlayerMessage(username, message) {
         stopMining("Oyuncu isteği");
         autonomous = false;
         followTarget = null;
+        followGoalTarget = null;
         answer = "Tamam, durdum.";
         break;
 
       case "resume":
+        pause();
         autonomous = true;
-        followTarget = null;
         currentGoal = "survive";
-        bot.pathfinder.setGoal(null);
         startLife();
         answer = "Hayatta kalmaya devam ediyorum!";
         break;
@@ -1332,9 +1420,17 @@ function startMinecraftBot() {
 
   newBot.on("login", () => {
     starting = false;
-    reconnectDelay = 15000;
 
     console.log("Minecraft bağlantısı başarılı.");
+
+    // Bağlantı 60 saniye sağlam kalırsa bekleme süresini sıfırla.
+    if (stableTimer) clearTimeout(stableTimer);
+
+    stableTimer = setTimeout(() => {
+      stableTimer = null;
+
+      if (bot === newBot) reconnectDelay = MIN_RECONNECT_MS;
+    }, 60000);
   });
 
   newBot.on("spawn", () => {
@@ -1351,18 +1447,18 @@ function startMinecraftBot() {
       authenticated = true;
 
       setTimeout(() => {
-        if (bot !== newBot) return;
+        if (bot !== newBot || !socketAlive(newBot)) return;
 
-        newBot.chat(`/login ${MC_PASSWORD}`);
+        safeChat(`/login ${MC_PASSWORD}`, newBot);
 
         setTimeout(() => {
-          if (bot !== newBot || rtpDone) return;
+          if (bot !== newBot || rtpDone || !socketAlive(newBot)) return;
 
           rtpDone = true;
-          newBot.chat("/rtp");
+          safeChat("/rtp", newBot);
 
           setTimeout(() => {
-            if (bot === newBot) {
+            if (bot === newBot && socketAlive(newBot)) {
               autonomous = true;
               currentGoal = "survive";
               startLife();
@@ -1392,11 +1488,26 @@ function startMinecraftBot() {
   });
 
   newBot.on("error", error => {
+    // Bağlantı kapanırken oluşan EPIPE normaldir. Sadece kısa bir not yaz.
+    if (error.code === "EPIPE" || error.code === "ECONNRESET") {
+      console.log("Bağlantı yazma hatası:", error.code);
+      return;
+    }
+
     console.error("Minecraft hatası:", error.message);
   });
 
   newBot.on("kicked", reason => {
-    console.log("Sunucudan atıldı:", reason);
+    const text = typeof reason === "string" ? reason : JSON.stringify(reason);
+
+    console.log("Sunucudan atıldı:", text);
+
+    // Sunucunun istediği bekleme süresini kaydet. Örnek: "wait 14 seconds".
+    const wait = text.match(/wait\s+(\d+)\s+seconds?/i);
+
+    if (wait) {
+      kickedWaitMs = Number(wait[1]) * 1000;
+    }
   });
 
   newBot.on("end", reason => {
@@ -1407,11 +1518,18 @@ function startMinecraftBot() {
 
     stopMining("Bağlantı kapandı");
 
+    if (stableTimer) {
+      clearTimeout(stableTimer);
+      stableTimer = null;
+    }
+
     bot = null;
     starting = false;
     authenticated = false;
     rtpDone = false;
     miningBusy = false;
+    followTarget = null;
+    followGoalTarget = null;
 
     if (!manuallyStopped && AUTO_START) {
       scheduleReconnect();
