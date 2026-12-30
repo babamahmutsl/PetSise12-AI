@@ -1,1 +1,33 @@
 
+{
+  "sunucu_adi": "PetŞişe12 Minecraft Sunucusu",
+  "ip": "hyatuk12.aternos.me",
+  "port": 42737,
+  "surum": "26.1.1",
+  "platform": "Java",
+  "hosting": "Aternos",
+
+  "kurucu": "bkank_kaan",
+  "admin": "osuranta6731",
+
+  "eklenti": {
+    "hesap_guvenligi": "AuthMe",
+    "kayit": "/register",
+    "giris": "/login",
+    "sifre_degistirme": "/changepassword",
+    "cikis": "/logout"
+  },
+
+  "yapay_zeka": {
+    "oyuncu_adi": "PetSiseAI",
+    "normal_oyuncu_gibi_davran": true,
+    "etrafta_dolas": true,
+    "sohbet_etsin": true,
+    "yalnizca_adi_yazilinca_cevap_ver": true,
+    "cevap_anahtari": "PetSiseAI",
+    "her_turlu_sunucu_sorusunu_anla": true,
+    "bilinmeyen_bilgileri_uydurma": true,
+    "sunucu_durumunu_kontrol_et": true,
+    "turkce_cevap_ver": true
+  }
+}
