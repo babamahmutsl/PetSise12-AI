@@ -688,6 +688,172 @@ function startLife() {
   miningLoop(currentGeneration);
 }
 
+// ================= HIZLI KOMUTLAR (yapay zekâ kullanmaz) =================
+
+const startedAt = Date.now();
+const stats = { commands: 0 };
+memory.waypoints ||= {};
+
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const xyz = p => `${Math.floor(p.x)} ${Math.floor(p.y)} ${Math.floor(p.z)}`;
+
+function pause() {
+  stopMining("Komut");
+  autonomous = false;
+  followTarget = null;
+}
+
+async function goTo(x, y, z, range = 1) {
+  pause();
+  const mine = generation;
+  say("Yola çıkıyorum!");
+  await bot.pathfinder.goto(new goals.GoalNear(x, y, z, range));
+  if (mine === generation) say("Vardım.");
+}
+
+function playerEntity(name) {
+  const entity = bot.players[name]?.entity;
+  if (!entity) throw new Error("Seni göremiyorum, biraz yaklaş.");
+  return entity;
+}
+
+async function toss(items) {
+  for (const item of items) await bot.tossStack(item);
+}
+
+async function wearArmor() {
+  const slots = { helmet: "head", chestplate: "torso", leggings: "legs", boots: "feet" };
+  const order = ["netherite", "diamond", "iron", "chainmail", "golden", "leather"];
+  for (const [part, slot] of Object.entries(slots)) {
+    const best = bot.inventory.items()
+      .filter(i => i.name.endsWith(part))
+      .sort((a, b) => order.indexOf(a.name.split("_")[0]) - order.indexOf(b.name.split("_")[0]))[0];
+    const worn = bot.inventory.slots[bot.getEquipmentDestSlot(slot)];
+    const rank = i => { const r = order.indexOf(i.name.split("_")[0]); return r < 0 ? 99 : r; };
+    if (best && (!worn || rank(best) < rank(worn))) await bot.equip(best, slot);
+  }
+}
+
+async function equipByName(word) {
+  const item = bot.inventory.items().find(i => i.name.endsWith(word));
+  if (!item) throw new Error("Envanterimde yok.");
+  await bot.equip(item, "hand");
+  say(`${item.name} elimde.`);
+}
+
+async function hold(control, ms) {
+  bot.setControlState(control, true);
+  await new Promise(r => setTimeout(r, ms));
+  bot?.setControlState(control, false);
+}
+
+// [kalıp, sadece kurucu mu, işlem]
+const COMMANDS = [
+  [/^(yardım|komutlar)$/, false, () => say("konum, saat, hava, oyuncular, mob, envanter, istatistik, zar, yazıtura, şaka, hesapla, noktalar, gel, git, dur...")],
+  [/^selam$/, false, u => say(`Selam ${u}!`)],
+  [/^konum$/, true, () => say(`Konumum: ${xyz(bot.entity.position)}`)],
+  [/^can$/, false, () => say(`Can: ${Math.round(bot.health)}/20, açlık: ${bot.food}/20`)],
+  [/^envanter$/, false, () => say(inventoryText())],
+  [/^saat$/, false, () => say(bot.time.timeOfDay < 12000 ? "Şu an gündüz." : "Şu an akşam/gece.")],
+  [/^hava$/, false, () => say(bot.isRaining ? "Yağmurlu." : "Açık.")],
+  [/^oyuncular$/, false, () => say(Object.keys(bot.players).join(", "))],
+  [/^mob$/, false, () => { const m = nearestHostile(); say(m ? `Yakında ${m.name} var!` : "Yakında düşman yok."); }],
+  [/^ping$/, false, u => say(`Pingin: ${bot.players[u]?.ping ?? "?"} ms`)],
+  [/^xp$/, false, () => say(`Seviye: ${bot.experience.level}`)],
+  [/^süre$/, false, () => say(`${Math.floor((Date.now() - startedAt) / 60000)} dakikadır çalışıyorum.`)],
+  [/^istatistik$/, false, u => say(`Komut: ${stats.commands}, senin AI isteklerin: ${profile(u).requests}`)],
+  [/^zar$/, false, () => say(`Zar: ${1 + Math.floor(Math.random() * 6)}`)],
+  [/^yazıtura$/, false, () => say(pick(["Yazı!", "Tura!"]))],
+  [/^şaka$/, false, () => say(pick(["Creeper neden partiye çağrılmaz? Ortamı patlatır.", "Enderman'le göz göze gelme, yanlış anlar.", "İskelet neden kavga etmez? Yüreği yok."]))],
+  [/^hesapla (-?\d+(?:\.\d+)?) ?([-+*\/x]) ?(-?\d+(?:\.\d+)?)$/, false, (u, m) => {
+    const a = Number(m[1]), b = Number(m[3]);
+    const r = { "+": a + b, "-": a - b, "*": a * b, x: a * b, "/": b ? a / b : "tanımsız" }[m[2]];
+    say(`Sonuç: ${r}`);
+  }],
+  [/^nokta kaydet (\S+)$/, true, (u, m) => {
+    const p = bot.entity.position;
+    memory.waypoints[m[1]] = { x: p.x, y: p.y, z: p.z };
+    saveMemory();
+    say(`${m[1]} kaydedildi.`);
+  }],
+  [/^nokta sil (\S+)$/, true, (u, m) => { delete memory.waypoints[m[1]]; saveMemory(); say("Silindi."); }],
+  [/^noktalar$/, false, () => say(Object.keys(memory.waypoints).join(", ") || "Kayıtlı nokta yok.")],
+  [/^nokta git (\S+)$/, true, (u, m) => {
+    if (!Object.hasOwn(memory.waypoints, m[1])) return say("Öyle bir nokta yok.");
+    const p = memory.waypoints[m[1]];
+    return goTo(p.x, p.y, p.z);
+  }],
+  [/^git (-?\d+) (-?\d+) (-?\d+)$/, true, (u, m) => goTo(+m[1], +m[2], +m[3])],
+  [/^gel$/, true, u => { const p = playerEntity(u).position; return goTo(p.x, p.y, p.z, 2); }],
+  [/^(eve dön|üsse dön)$/, true, () => base.location ? goTo(base.location.x, base.location.y, base.location.z, 2) : say("Henüz üssüm yok.")],
+  [/^bekle$/, true, () => { pause(); say("Bekliyorum."); }],
+  [/^zıpla$/, true, () => hold("jump", 500)],
+  [/^eğil$/, true, () => hold("sneak", 2000)],
+  [/^dans$/, true, async () => { for (let i = 0; i < 6 && bot; i++) { await hold("sneak", 200); await hold("jump", 300); } }],
+  [/^bak$/, true, u => bot.lookAt(playerEntity(u).position.offset(0, 1.6, 0))],
+  [/^uyu$/, true, async () => {
+    const bed = bot.findBlock({ matching: b => bot.isABed(b), maxDistance: 4 });
+    if (!bed) return say("Yakınımda yatak yok.");
+    pause();
+    await bot.sleep(bed);
+    say("İyi geceler.");
+  }],
+  [/^uyan$/, true, () => bot.wake()],
+  [/^zırh giy$/, true, async () => { await wearArmor(); say("Zırhımı kontrol ettim."); }],
+  [/^kazma al$/, true, () => equipByName("_pickaxe")],
+  [/^kılıç al$/, true, () => equipByName("_sword")],
+  [/^balta al$/, true, () => equipByName("_axe")],
+  [/^elindekini at$/, true, () => bot.heldItem ? toss([bot.heldItem]) : say("Elim boş.")],
+  [/^hepsini at$/, true, () => toss(bot.inventory.items())],
+  [/^balık tut$/, true, async () => { pause(); await equipByName("fishing_rod"); await bot.fish(); say("Bir şey yakaladım!"); }],
+  [/^savun$/, true, async () => {
+    const mob = nearestHostile();
+    if (!mob) return say("Düşman yok.");
+    pause();
+    const mine = generation;
+    const sword = bot.inventory.items().find(i => i.name.endsWith("_sword"));
+    if (sword) await bot.equip(sword, "hand");
+    for (let i = 0; i < 20 && bot && mine === generation && mob.isValid; i++) {
+      if (bot.entity.position.distanceTo(mob.position) < 3.5) {
+        await bot.lookAt(mob.position.offset(0, 1, 0));
+        bot.attack(mob);
+      }
+      await new Promise(r => setTimeout(r, 700));
+    }
+  }]
+];
+
+async function runCommand(username, clean) {
+  const text = clean.toLowerCase()
+    .replace(/^.*?petsiseai[\s,:!]*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  for (const [pattern, ownerOnly, action] of COMMANDS) {
+    const match = text.match(pattern);
+    if (!match) continue;
+
+    if (ownerOnly && !OWNERS.includes(username.toLowerCase())) {
+      say("Bunu sadece kurucular isteyebilir.");
+      return true;
+    }
+
+    stats.commands++;
+
+    try {
+      if (!bot.entity) throw new Error("Henüz hazır değilim.");
+      await action(username, match);
+    } catch (error) {
+      console.error("Komut hatası:", error.message);
+      say("Bunu yapamadım.");
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
 // ================= OYUNCU İSTEKLERİ =================
 
 async function playerIntent(username, message) {
@@ -758,6 +924,8 @@ async function handlePlayerMessage(username, message) {
   }
 
   try {
+    if (await runCommand(username, clean)) return;
+
     const intent = await playerIntent(username, clean);
 
     // Cevap beklenirken bot çıkmış olabilir.
