@@ -89,7 +89,7 @@ yonetici:
 
 guvenlik:
   sifreleri_kaydetme: true
-  kisisel_bilgileri_ogrenme: true
+  kisisel_bilgileri_ogrenme: false
   oyuncu_komutlariyla_ayar_degistirme: false
   yetkili_onayi_olmadan_sunucu_bilgisi_degistirme: false
 
